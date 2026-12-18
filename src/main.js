@@ -1,6 +1,7 @@
 import {
   mbOrGb, duration, growth, summaryParts, shortName, bannerText, settingsToConfig, limitsFor, esc,
   keptFilter, filterRows, filterChoices, rowBadges, tabLabel, limitChoice, limitChoices, headline, whichSite,
+  closeGroups, whyText, freedText, closesSummary, ago, topSite, repeatNote, siteTipBrowsers, geckoBrowsers,
 } from "./format.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -21,6 +22,11 @@ let confirmPid = null;
 let procFilter = null;
 /** Which browser's limits the settings edit (a key), or null for the main ones. */
 let limitTarget = null;
+/** What the Activity tab shows: "log" or "closes". */
+let activityView = "log";
+/** The record of closes as last fetched, and the `closes_rev` it was fetched at. */
+let closes = null;
+let closesRev = null;
 
 let toastTimer;
 /** A short message under the header. The app's web view doesn't show
@@ -100,7 +106,8 @@ function render() {
 
   $("#enabled").checked = config.enabled;
   $("#enabled-label").textContent = config.enabled ? "On" : "Paused";
-  for (const b of document.querySelectorAll(".segmented button")) {
+  // Only the mode buttons: the other radio groups look after their own.
+  for (const b of document.querySelectorAll(".mode .segmented button")) {
     const on = b.dataset.mode === config.mode;
     b.setAttribute("aria-checked", String(on));
     b.tabIndex = on ? 0 : -1;
@@ -124,12 +131,15 @@ function render() {
 
   $("#checked").textContent = s.checked_at ? `Checked ${timeOf(s.checked_at)}` : "";
   renderAboutProcesses(s.browsers);
+  renderSiteTip(config, s);
   renderProcFilter(s.browsers);
   renderRows(config, s);
   renderEvents(events);
   renderLimitTargets(view.limit_targets);
   if (!settingsDirty) fillSettings(config);
   $("#log-path").textContent = view.log_path;
+  $("#closes-path").textContent = view.closes_path;
+  loadCloses();
 }
 
 /** A radio group of small buttons; `choices` are [value, label, extra class]. */
@@ -205,6 +215,57 @@ function renderAboutProcesses(browsers) {
     .join(" ")}`;
 }
 
+/** The tip that Firefox can name its sites, until it does or the tip is put away. */
+function renderSiteTip(config, s) {
+  const browsers = siteTipBrowsers(config, s);
+  $("#site-tip").hidden = !browsers.length;
+  if (browsers.length) {
+    const who = browsers.map((b) => b.name).join(" and ");
+    $("#site-tip-text").textContent =
+      `${who} can tell Tab Guard which site is in each process, so you can see which sites keep getting closed. It takes one setting.`;
+  }
+  renderSitesHelpButtons(s);
+}
+
+let helpKey = null;
+/** One "Open about:config" button per Firefox-family browser running. */
+function renderSitesHelpButtons(s) {
+  const browsers = geckoBrowsers(s);
+  const key = JSON.stringify(browsers.map((b) => [b.id, b.name]));
+  if (key === helpKey) return;
+  helpKey = key;
+  $("#sites-help-open").innerHTML = browsers
+    .map((b) => `<button type="button" data-browser="${b.id}">Open about:config in ${esc(b.name)}</button>`)
+    .join("");
+}
+
+function showSitesHelp() {
+  $("#sites-help-status").textContent = "";
+  if (!$("#sites-help").open) $("#sites-help").showModal();
+}
+$("#site-tip-how").addEventListener("click", showSitesHelp);
+for (const b of document.querySelectorAll(".sites-how")) b.addEventListener("click", showSitesHelp);
+$("#site-tip-no").addEventListener("click", () => saveConfig({ ...view.config, site_tip_dismissed: true }));
+$("#sites-help-done").addEventListener("click", () => $("#sites-help").close());
+/** Run one of the how-to's commands and say what happened inside the dialog,
+ *  since the toast sits behind it. */
+async function helpAction(button, cmd, args) {
+  button.disabled = true;
+  let text;
+  try {
+    text = await invoke(cmd, args);
+  } catch (err) {
+    text = String(err);
+  }
+  $("#sites-help-status").textContent = text;
+  button.disabled = false;
+}
+$("#sites-help-open").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b) helpAction(b, "open_about_config", { browser: Number(b.dataset.browser) });
+});
+$("#copy-site-setting").addEventListener("click", (e) => helpAction(e.target, "copy_site_setting"));
+
 function renderRows(config, s) {
   const tbody = $("#rows");
   const several = s.browsers.length > 1;
@@ -217,6 +278,7 @@ function renderRows(config, s) {
     return;
   }
   const scale = Math.max(limitsFor(config, null).kill_mb, ...rows.map((r) => r.mem_mb));
+  const repeat = (r) => (r.kind === "tab" ? repeatNote(r.site, view.site_closes) : null);
   // The table is redrawn every few seconds; put keyboard focus back where it was.
   const focused = document.activeElement?.closest?.("#rows") ? document.activeElement.dataset : null;
   tbody.replaceChildren(
@@ -226,7 +288,9 @@ function renderRows(config, s) {
       const pill = { warn: "Warning", over: r.action || "Over limit", spared: "Spared" }[r.status];
       const isTab = r.kind === "tab";
       tr.innerHTML = `
-        <td class="proc"><span class="pid">${r.pid}</span>${kindBadges(r)}</td>
+        <td class="proc"><span class="pid">${r.pid}</span>${kindBadges(r)}${
+          r.site ? `<span class="site" title="${esc(r.site)}">${esc(r.site)}</span>` : ""}${
+          repeat(r) ? `<span class="kind repeat">${esc(repeat(r))}</span>` : ""}</td>
         <td><div class="mem"><div class="bar" aria-hidden="true"><div class="fill" style="width:${(100 * r.mem_mb) / scale}%"></div></div>
             <span class="val">${mbOrGb(r.mem_mb)}</span></div></td>
         <td class="num ${r.growth_mb_per_min > 5 ? "grow-up" : ""}">${growth(r.growth_mb_per_min)}</td>
@@ -303,6 +367,70 @@ function renderEvents(events) {
   );
 }
 
+/** Fetch the record of closes when the Closed tabs view is showing and it
+ *  has changed since the last fetch. It's too big to send with every poll. */
+async function loadCloses() {
+  if (!view || activityView !== "closes" || $("#activity").hidden || closesRev === view.closes_rev) return;
+  const rev = view.closes_rev;
+  try {
+    closes = await invoke("get_closes");
+    closesRev = rev;
+  } catch (e) {
+    toast(`Couldn't read the record of closes: ${e}`, true);
+    return;
+  }
+  renderCloses();
+}
+
+function renderCloses() {
+  const { records, total } = closes;
+  $("#closes-summary").textContent = closesSummary(records, total);
+  const groups = closeGroups(records);
+  const top = topSite(groups);
+  $("#top-site").textContent = top;
+  $("#top-site").hidden = !top;
+  const tbody = $("#close-rows");
+  if (!groups.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="empty">Nothing has been closed yet.</td></tr>`;
+    return;
+  }
+  // Say which browser when it isn't obvious: a site that isn't known, or more than one browser.
+  const several = new Set(groups.map((g) => g.browser)).size > 1;
+  tbody.innerHTML = groups
+    .map(
+      (g) => `<tr>
+        <td>${g.site ? `<span class="site" title="${esc(g.site)}">${esc(g.site)}</span>` : `<span class="unknown">Site not known</span>`}${
+          several || !g.site ? `<span class="kind browser">${esc(shortName(g.browser))}</span>` : ""}</td>
+        <td class="num">${g.week >= 2 && g.site ? `<span class="kind repeat">${g.week}</span>` : g.week}</td>
+        <td class="num">${g.count}</td>
+        <td>${esc(whyText(g.why))}</td>
+        <td class="num">${esc(ago(g.last))}</td>
+        <td class="num">${mbOrGb(g.mem_mb)}</td>
+        <td class="num ${g.growth_mb_per_min > 5 ? "grow-up" : ""}">${growth(g.growth_mb_per_min)}</td>
+        <td class="num age-col">${duration(g.age_secs)}</td>
+        <td class="num">${freedText(g.freed_mb)}</td>
+      </tr>`,
+    )
+    .join("");
+}
+
+/** Switch the Activity tab between its log and the closes added up by site. */
+function showActivityView(name) {
+  activityView = name;
+  for (const b of document.querySelectorAll("#activity-view button")) {
+    const on = b.dataset.view === name;
+    b.setAttribute("aria-checked", String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
+  $("#log-view").hidden = name !== "log";
+  $("#closes-view").hidden = name !== "closes";
+  $("#closes-summary").hidden = name !== "closes";
+  loadCloses();
+}
+for (const b of document.querySelectorAll("#activity-view button")) {
+  b.addEventListener("click", () => showActivityView(b.dataset.view));
+}
+
 // ---------------------------------------------------------------- settings
 
 const form = $("#settings-form");
@@ -367,7 +495,7 @@ $("#autostart").addEventListener("change", async (e) => {
 
 $("#enabled").addEventListener("change", (e) => saveConfig({ ...view.config, enabled: e.target.checked }));
 
-for (const b of document.querySelectorAll(".segmented button")) {
+for (const b of document.querySelectorAll(".mode .segmented button")) {
   b.addEventListener("click", () => saveConfig({ ...view.config, mode: b.dataset.mode }));
 }
 
@@ -388,6 +516,7 @@ function arrowKeys(container, items, choose) {
 arrowKeys($(".mode .segmented"), "button", (b) => b.click());
 arrowKeys($("#proc-filter"), "button", (b) => b.click());
 arrowKeys($("#limit-targets"), "button", (b) => b.click());
+arrowKeys($("#activity-view"), "button", (b) => b.click());
 arrowKeys($(".tabs"), "button", (t) => showPanel(t.dataset.panel));
 
 /** Switch tabs. Also called by the app when the menu bar's About item is used. */
@@ -397,6 +526,7 @@ function showPanel(name) {
     t.tabIndex = t.dataset.panel === name ? 0 : -1;
     $(`#${t.dataset.panel}`).hidden = t.dataset.panel !== name;
   }
+  loadCloses();
 }
 window.showPanel = showPanel;
 

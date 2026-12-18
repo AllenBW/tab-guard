@@ -70,6 +70,16 @@ pub struct Proc {
     pub age_secs: u64,
     /// Memory growth over the last few minutes, MB per minute.
     pub growth_mb_per_min: f64,
+    /// The most it has ever used, which the kernel keeps: a spike between
+    /// two checks shows here and nowhere else.
+    pub peak_mb: u64,
+    /// The site a Firefox tab process holds ("linkedin.com"), when Firefox
+    /// is set to say so (see `gecko_content`).
+    pub site: Option<String>,
+    /// A tab process's memory over the last few minutes, oldest first, as
+    /// (seconds ago, MB). Kept for the record of a close, not for the window.
+    #[serde(skip)]
+    pub trail: Vec<(u64, u64)>,
 }
 
 /// One running browser.
@@ -111,8 +121,18 @@ enum Known {
     /// `start` tells a reused pid apart from the process we classified.
     /// `content` marks a Firefox content process, whose kind comes from
     /// the name it gives macOS; `named` says that name has been seen (see
-    /// `name_content`).
-    Browser { kind: Kind, start: u64, parent: u32, family: Family, app: String, profile: Option<String>, content: bool, named: bool },
+    /// `name_content`), and `site` is the site that name gave, if it did.
+    Browser {
+        kind: Kind,
+        start: u64,
+        parent: u32,
+        family: Family,
+        app: String,
+        profile: Option<String>,
+        content: bool,
+        named: bool,
+        site: Option<String>,
+    },
 }
 
 /// What grouping needs to know about one browser process.
@@ -150,6 +170,8 @@ const NAME_WAIT_SECS: u64 = 30;
 /// when it gives it a job.
 const NAME_REFRESH: Duration = Duration::from_secs(15);
 const MB: u64 = 1024 * 1024;
+/// How many points of a tab process's recent memory a `Proc` carries.
+const TRAIL_POINTS: usize = 20;
 
 impl Sampler {
     pub fn new() -> Self {
@@ -193,7 +215,8 @@ impl Sampler {
                 let k = identify(pid, &mut self.main_exe);
                 self.known.insert(pid, k);
             }
-            let Some(&Known::Browser { kind, start, parent, .. }) = self.known.get(&pid) else { continue };
+            let Some(Known::Browser { kind, start, parent, site, .. }) = self.known.get(&pid) else { continue };
+            let (kind, start, parent, site) = (*kind, *start, *parent, site.clone());
             let Some(ri) = rusage(pid) else {
                 self.known.remove(&pid);
                 continue;
@@ -222,7 +245,18 @@ impl Sampler {
                 hist.pop_front();
             }
 
-            procs.push(Proc { pid, browser: pid, kind, mem_mb, cpu, age_secs, growth_mb_per_min: growth_mb_per_min(hist) });
+            procs.push(Proc {
+                pid,
+                browser: pid,
+                kind,
+                mem_mb,
+                cpu,
+                age_secs,
+                growth_mb_per_min: growth_mb_per_min(hist),
+                peak_mb: (ri.ri_lifetime_max_phys_footprint / MB).max(mem_mb),
+                site,
+                trail: if kind == Kind::Tab { trail(hist, now, TRAIL_POINTS) } else { Vec::new() },
+            });
             members.push((pid, kind, parent, start));
         }
 
@@ -266,16 +300,17 @@ impl Sampler {
         let Some(names) = content_names() else { return };
         self.names_read = Some(now);
         for p in procs.iter_mut() {
-            let Some(Known::Browser { kind, content: true, named, .. }) = self.known.get_mut(&p.pid) else { continue };
+            let Some(Known::Browser { kind, content: true, named, site, .. }) = self.known.get_mut(&p.pid) else { continue };
             match names.get(&p.pid) {
                 Some(name) => {
-                    *kind = gecko_content_kind(name);
+                    (*kind, *site) = gecko_content(name);
                     *named = true;
                 }
                 // Not named yet. A browser that never names them leaves them tabs.
                 None => *named = p.age_secs > NAME_WAIT_SECS,
             }
             p.kind = *kind;
+            p.site = site.clone();
             if let Some(m) = members.iter_mut().find(|m| m.0 == p.pid) {
                 m.1 = *kind;
             }
@@ -283,11 +318,35 @@ impl Sampler {
     }
 }
 
-/// What a Firefox content process is, from the name it gives macOS: web
-/// pages ("Web Content", "Isolated Web Content") and local files are tabs;
-/// extensions, Firefox's own pages and service workers aren't.
-pub fn gecko_content_kind(name: &str) -> Kind {
-    if name.ends_with("Web Content") || name.ends_with("File Content") { Kind::Tab } else { Kind::Other }
+/// What a Firefox content process is, and the site it holds if it says,
+/// from the name it gives macOS: web pages ("FirefoxCP Web Content",
+/// "FirefoxCP Isolated Web Content") and local files are tabs; extensions,
+/// Firefox's own pages and service workers aren't.
+///
+/// With `fission.processSiteNames` turned on in about:config, Firefox names
+/// each process that belongs to one site after it ("FirefoxCP
+/// https://linkedin.com"; checked in Firefox 162). That's the only way to
+/// learn the site from outside the browser. It names a site's service
+/// worker process the same way, so those count as tabs of the site then.
+/// Private windows keep the plain name.
+pub fn gecko_content(name: &str) -> (Kind, Option<String>) {
+    let site = site_in(name);
+    let tab = site.is_some() || name.ends_with("Web Content") || name.ends_with("File Content");
+    (if tab { Kind::Tab } else { Kind::Other }, site)
+}
+
+/// "linkedin.com" from "FirefoxCP https://linkedin.com": what follows the
+/// scheme, without the container Firefox adds after a "^". Only the
+/// characters a host and port can have are kept, since this goes into the
+/// log and the window.
+fn site_in(name: &str) -> Option<String> {
+    let (_, rest) = name.split_once("://")?;
+    let host: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+        .take(100)
+        .collect();
+    (!host.is_empty()).then_some(host)
 }
 
 /// pid -> the name each running process gave macOS, from `lsappinfo list`,
@@ -347,7 +406,7 @@ fn identify(pid: u32, main_exe: &mut HashMap<String, String>) -> Known {
     // Chromium browsers run every profile in one process; Firefox runs one per profile.
     let profile = if kind == Kind::Main && family == Family::Gecko { profile_name(&args) } else { None };
     let content = family == Family::Gecko && kind == Kind::Tab;
-    Known::Browser { kind, start, parent: parent_pid(pid), family, app: app.to_string(), profile, content, named: !content }
+    Known::Browser { kind, start, parent: parent_pid(pid), family, app: app.to_string(), profile, content, named: !content, site: None }
 }
 
 /// The first of a process's paths that's inside a supported browser: where
@@ -531,6 +590,20 @@ pub fn growth_mb_per_min(hist: &VecDeque<(Instant, u64)>) -> f64 {
     }
 }
 
+/// Up to `points` of a process's recent samples, evenly spread and always
+/// ending with the newest, as (seconds ago, MB), oldest first.
+pub fn trail(hist: &VecDeque<(Instant, u64)>, now: Instant, points: usize) -> Vec<(u64, u64)> {
+    let n = hist.len();
+    let take = n.min(points);
+    (0..take)
+        .map(|i| {
+            // The last of `take` evenly spaced picks is the newest sample.
+            let (t, mb) = hist[if take == 1 { n - 1 } else { i * (n - 1) / (take - 1) }];
+            (now.duration_since(t).as_secs(), mb)
+        })
+        .collect()
+}
+
 /// The exec path at the front of a KERN_PROCARGS2 buffer, after argc.
 pub fn parse_exec_path(buf: &[u8]) -> Option<String> {
     let rest = buf.get(4..)?;
@@ -640,10 +713,11 @@ pub fn proc_start(pid: u32) -> Option<u64> {
     rusage(pid).map(|r| r.ri_proc_start_abstime)
 }
 
-fn rusage(pid: u32) -> Option<libc::rusage_info_v2> {
-    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+/// Version 4 of the kernel's figures, the first with the lifetime peak.
+fn rusage(pid: u32) -> Option<libc::rusage_info_v4> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     let rc = unsafe {
-        libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V2, info.as_mut_ptr() as *mut libc::rusage_info_t)
+        libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V4, info.as_mut_ptr() as *mut libc::rusage_info_t)
     };
     (rc == 0).then(|| unsafe { info.assume_init() })
 }
@@ -836,12 +910,14 @@ mod tests {
 
     #[test]
     fn names_firefox_content_processes() {
-        assert_eq!(gecko_content_kind("FirefoxCP Isolated Web Content"), Kind::Tab);
-        assert_eq!(gecko_content_kind("FirefoxCP Web Content"), Kind::Tab);
-        assert_eq!(gecko_content_kind("LibreWolfCP File Content"), Kind::Tab);
-        assert_eq!(gecko_content_kind("FirefoxCP WebExtensions"), Kind::Other);
-        assert_eq!(gecko_content_kind("FirefoxCP Privileged Content"), Kind::Other);
-        assert_eq!(gecko_content_kind("FirefoxCP Isolated Service Worker"), Kind::Other);
+        let kind = |name: &str| gecko_content(name).0;
+        assert_eq!(kind("FirefoxCP Isolated Web Content"), Kind::Tab);
+        assert_eq!(kind("FirefoxCP Web Content"), Kind::Tab);
+        assert_eq!(kind("LibreWolfCP File Content"), Kind::Tab);
+        assert_eq!(kind("FirefoxCP WebExtensions"), Kind::Other);
+        assert_eq!(kind("FirefoxCP Privileged Content"), Kind::Other);
+        assert_eq!(kind("FirefoxCP Isolated Service Worker"), Kind::Other);
+        assert_eq!(gecko_content("FirefoxCP Isolated Web Content").1, None);
         let text = r#"
 41) "Firefox" ASN:0x0-0x32032: (in front)
     bundleID="org.mozilla.firefox"
@@ -858,6 +934,38 @@ mod tests {
         assert_eq!(names.get(&64290).map(String::as_str), Some("FirefoxCP WebExtensions"));
         assert_eq!(names.get(&15574).map(String::as_str), Some("FirefoxCP Isolated Web Content"));
         assert_eq!(names.len(), 3);
+    }
+
+    #[test]
+    fn a_firefox_process_named_after_its_site_is_a_tab() {
+        // What Firefox 162 calls them with fission.processSiteNames on (seen 2026-12-18).
+        let site = |name: &str| gecko_content(name);
+        assert_eq!(site("FirefoxCP https://linkedin.com"), (Kind::Tab, Some("linkedin.com".into())));
+        assert_eq!(site("Firefox Developer EditionCP https://wikipedia.org"), (Kind::Tab, Some("wikipedia.org".into())));
+        assert_eq!(site("FirefoxCP http://localhost:5174"), (Kind::Tab, Some("localhost:5174".into())));
+        // A container tab's process carries the container after a "^".
+        assert_eq!(site("FirefoxCP https://example.com^userContextId=2"), (Kind::Tab, Some("example.com".into())));
+        // Nothing but a host gets into the log or the window.
+        assert_eq!(site("FirefoxCP https://a.example/<b>\" x").1.as_deref(), Some("a.example"));
+        assert_eq!(site("FirefoxCP https://").1, None);
+        assert_eq!(site(&format!("FirefoxCP https://{}", "a".repeat(300))).1.map(|s| s.len()), Some(100));
+        assert_eq!(site("FirefoxCP WebExtensions"), (Kind::Other, None));
+    }
+
+    #[test]
+    fn a_trail_is_spread_over_the_history_and_ends_now() {
+        let t0 = Instant::now();
+        let hist: VecDeque<(Instant, u64)> = (0..101).map(|i| (t0 + Duration::from_secs(3 * i), 500 + i)).collect();
+        let now = t0 + Duration::from_secs(300);
+        let t = trail(&hist, now, 20);
+        assert_eq!(t.len(), 20);
+        assert_eq!((t[0], t[19]), ((300, 500), (0, 600)), "oldest first, newest last");
+        assert!(t.windows(2).all(|w| w[0].0 > w[1].0));
+        // Fewer samples than points: all of them.
+        let few: VecDeque<(Instant, u64)> = hist.iter().copied().take(3).collect();
+        assert_eq!(trail(&few, t0 + Duration::from_secs(6), 20), [(6, 500), (3, 501), (0, 502)]);
+        assert_eq!(trail(&few, now, 1), [(294, 502)]);
+        assert!(trail(&VecDeque::new(), now, 20).is_empty());
     }
 
     #[test]
@@ -949,6 +1057,7 @@ mod tests {
         assert!(browser_app(&path).is_none());
         let ri = rusage(me).expect("own rusage");
         assert!(ri.ri_phys_footprint > 0);
+        assert!(ri.ri_lifetime_max_phys_footprint >= ri.ri_phys_footprint / 2, "the kernel keeps a peak");
         assert_eq!(parent_pid(me), unsafe { libc::getppid() } as u32);
         let args = proc_args(me).expect("own args");
         assert!(!args.is_empty());
@@ -974,7 +1083,7 @@ mod tests {
             let n = procs.iter().filter(|p| p.browser == b.id).count();
             println!("{} ({}): {n} processes, {}", b.name, b.id, b.app);
             for p in procs.iter().filter(|p| p.browser == b.id && p.kind != Kind::Other) {
-                println!("    {:>6} {:?} {} MB", p.pid, p.kind, p.mem_mb);
+                println!("    {:>6} {:?} {} MB (peak {}) {}", p.pid, p.kind, p.mem_mb, p.peak_mb, p.site.as_deref().unwrap_or(""));
             }
         }
         for p in procs.iter().take(8) {

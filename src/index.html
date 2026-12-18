@@ -54,6 +54,30 @@
       <button id="welcome-done" class="primary">Got it</button>
     </dialog>
 
+    <!-- How to make Firefox name each process's site. Opened from the tip and from Closed tabs. -->
+    <dialog id="sites-help" class="welcome" aria-labelledby="sites-help-title">
+      <h2 id="sites-help-title">See which site is in each process</h2>
+      <p>
+        Firefox and the browsers built on it can label each tab process with its site. Tab Guard then
+        shows the site beside the process, names it when it closes one, and adds up which sites keep
+        getting closed.
+      </p>
+      <ol>
+        <li>Open <code>about:config</code> in the browser and accept its warning.
+          <span id="sites-help-open" class="help-buttons"></span></li>
+        <li>Search for <code>fission.processSiteNames</code> and switch it to <b>true</b>.
+          <span class="help-buttons"><button type="button" id="copy-site-setting">Copy the name</button></span></li>
+        <li>Quit the browser and open it again.</li>
+      </ol>
+      <p class="muted small">
+        Before you do: the label is the process's name on your Mac, so other apps here can read it too
+        (Activity Monitor shows it). Private windows are never labelled. A site's service worker gets
+        the same label as its tabs, so Tab Guard treats it as one of them. Chrome has no such setting.
+      </p>
+      <p id="sites-help-status" class="small" role="status"></p>
+      <button id="sites-help-done" class="primary">Done</button>
+    </dialog>
+
     <nav class="tabs" role="tablist" aria-label="Sections">
       <button type="button" role="tab" id="tab-processes" aria-controls="processes" data-panel="processes" aria-selected="true">Processes</button>
       <button type="button" role="tab" id="tab-settings" aria-controls="settings" data-panel="settings">Limits &amp; settings</button>
@@ -68,6 +92,13 @@
           <div id="proc-filter" class="segmented small-seg" role="radiogroup" aria-label="Show processes from" hidden></div>
           <span class="spacer"></span>
           <span id="about-processes" class="about-processes"></span>
+        </div>
+        <div id="site-tip" class="tip" hidden>
+          <span id="site-tip-text"></span>
+          <span class="tip-buttons">
+            <button type="button" id="site-tip-how">Show me how</button>
+            <button type="button" id="site-tip-no" class="link">Don't show this</button>
+          </span>
         </div>
         <div class="scroll-box" tabindex="0" role="region" aria-label="Browser processes">
         <table>
@@ -88,7 +119,8 @@
         </div>
         <p class="muted small">
           Memory is each process's own footprint (what Activity Monitor shows). One tab process can hold
-          several tabs. Browsers don't tell other apps which website runs in which process; Firefox's
+          several tabs. Browsers don't tell other apps which website runs in which process, unless Firefox
+          is <button type="button" class="link inline sites-how">set to</button>; Firefox's
           about:processes and Chrome's process-internals pages do.
         </p>
       </section>
@@ -176,8 +208,48 @@
       </section>
 
       <section id="activity" class="panel" role="tabpanel" aria-labelledby="tab-activity" hidden>
-        <ul id="events" class="events scroll-box" tabindex="0" aria-label="Activity, newest first"></ul>
-        <p class="muted small">Also written to <code id="log-path"></code></p>
+        <div class="panel-bar">
+          <div id="activity-view" class="segmented small-seg" role="radiogroup" aria-label="Show">
+            <button type="button" role="radio" data-view="log" aria-checked="true" tabindex="0">Log</button>
+            <button type="button" role="radio" data-view="closes" aria-checked="false" tabindex="-1">Closed tabs</button>
+          </div>
+          <span id="closes-summary" class="muted" hidden></span>
+        </div>
+        <div id="log-view" class="view">
+          <ul id="events" class="events scroll-box" tabindex="0" aria-label="Activity, newest first"></ul>
+          <p class="muted small">Also written to <code id="log-path"></code></p>
+        </div>
+        <div id="closes-view" class="view" hidden>
+          <p id="top-site" class="top-site" hidden></p>
+          <div class="scroll-box" tabindex="0" role="region" aria-label="Closed tabs, by site">
+            <table class="closes">
+              <caption class="visually-hidden">Closed tab processes by site, most closed first</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Site</th>
+                  <th scope="col" class="num">This week</th>
+                  <th scope="col" class="num">In all</th>
+                  <th scope="col">Closed for</th>
+                  <th scope="col" class="num">Last</th>
+                  <th scope="col" class="num">Size</th>
+                  <th scope="col" class="num">Growing</th>
+                  <th scope="col" class="num age-col">Lived</th>
+                  <th scope="col" class="num">Freed</th>
+                </tr>
+              </thead>
+              <tbody id="close-rows"></tbody>
+            </table>
+          </div>
+          <p class="muted small">
+            Size, growth and how long the process lived are the typical (middle) figures at the moment of
+            closing. Freed is how far the browser's total fell in the seconds after. Each close is kept on
+            this Mac in <code id="closes-path"></code>, with its last five minutes of memory.
+          </p>
+          <p class="muted small">
+            Sites are known only for Firefox and the browsers built on it, once they're set to label
+            their processes. <button type="button" class="link inline sites-how">How to turn that on</button>
+          </p>
+        </div>
       </section>
     </main>
   </body>

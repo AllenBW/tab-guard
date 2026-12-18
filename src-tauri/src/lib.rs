@@ -2,6 +2,7 @@
 //! and Chrome, and the browsers built on them) and closes the ones that grow
 //! past your limits.
 
+mod closes;
 mod config;
 mod engine;
 mod guard;
@@ -9,7 +10,7 @@ mod sampler;
 
 use config::Config;
 use engine::gb;
-use guard::{local_time, next_morning, pause_end_text, unix_now, Guard, Snapshot, View};
+use guard::{local_time, next_morning, pause_end_text, unix_now, ClosesView, Guard, Snapshot, View};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -373,11 +374,7 @@ fn monitor(app: AppHandle, shared: Arc<Shared>, wake: Receiver<()>) {
             (g.config.clone(), g.snapshot.clone(), closed)
         };
         if let (Some(c), true) = (&closed, cfg.notify_on_close) {
-            notify(&format!(
-                "Closed a {} tab process using {}. Its tabs show as crashed, with a button to reload them.",
-                c.browser,
-                gb(c.mem_mb)
-            ));
+            notify(&close_notice(c));
         }
 
         // Tray calls block until the main thread runs them, and the main
@@ -400,6 +397,16 @@ fn monitor(app: AppHandle, shared: Arc<Shared>, wake: Receiver<()>) {
     }
 }
 
+/// What the notification says about a close.
+fn close_notice(c: &guard::Closed) -> String {
+    let site = c.site.as_ref().map(|s| format!(" ({s})")).unwrap_or_default();
+    format!(
+        "Closed a {} tab process{site} using {}. Its tabs show as crashed, with a button to reload them.",
+        c.browser,
+        gb(c.mem_mb)
+    )
+}
+
 // ---------------------------------------------------------------- commands
 
 /// What the window shows: the guard's state plus app-level details.
@@ -420,6 +427,16 @@ fn get_view(app: AppHandle, shared: State<'_, Arc<Shared>>) -> WindowView {
         update_status: shared.update_status.lock().unwrap().clone(),
     }
 }
+
+/// The newest closes on record, for the window's "Closed tabs" view. Asked
+/// for only when that view is showing and `closes_rev` has moved.
+#[tauri::command]
+fn get_closes(shared: State<'_, Arc<Shared>>) -> ClosesView {
+    shared.guard.lock().unwrap().closes(CLOSES_SHOWN)
+}
+
+/// How many closes the window adds up.
+const CLOSES_SHOWN: usize = 500;
 
 #[tauri::command]
 fn save_config(app: AppHandle, shared: State<'_, Arc<Shared>>, config: Config) {
@@ -534,12 +551,55 @@ fn task_manager_hint(name: &str) -> String {
     }
 }
 
-/// Ask a Firefox-family browser over Apple Events to open about:processes,
-/// with the address on the clipboard as a fallback (`open` doesn't know the
-/// about: scheme).
-fn open_gecko_processes_page(app: &str, name: &str) -> String {
+/// The about:config setting that makes a Firefox-family browser name each
+/// tab process after its site (see `sampler::gecko_content`).
+const SITE_NAMES_SETTING: &str = "fission.processSiteNames";
+
+/// Put some text on the clipboard.
+fn copy(text: &str) -> bool {
+    use std::io::Write as _;
+    let mut pbcopy = std::process::Command::new("pbcopy");
+    pbcopy.stdin(std::process::Stdio::piped());
+    let Ok(mut child) = pbcopy.spawn() else { return false };
+    let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    child.wait().is_ok_and(|s| s.success()) && wrote
+}
+
+/// Open about:config in a Firefox-family browser, for turning on site
+/// names. `browser` says which one, as for `open_about_processes`.
+#[tauri::command]
+async fn open_about_config(browser: Option<u32>, shared: State<'_, Arc<Shared>>) -> Result<String, String> {
+    let (app, name) = {
+        let g = shared.guard.lock().unwrap();
+        let gecko = |b: &&guard::BrowserSummary| b.family == sampler::Family::Gecko;
+        let mut all = g.snapshot.browsers.iter().filter(gecko);
+        let b = all.clone().find(|b| Some(b.id) == browser).or(all.next());
+        let b = b.ok_or("No Firefox-family browser is running")?;
+        (b.app.clone(), b.name.clone())
+    };
+    Ok(if ask_gecko_to_open(&app, "about:config") {
+        format!("Asked {name} to open about:config. If no tab appeared, type about:config in its address bar.")
+    } else {
+        format!("{name} didn't accept the request. Type about:config in its address bar.")
+    })
+}
+
+/// Copy the site-names setting's name, to paste into about:config's search box.
+#[tauri::command]
+fn copy_site_setting() -> Result<String, String> {
+    if copy(SITE_NAMES_SETTING) {
+        Ok(format!("Copied {SITE_NAMES_SETTING}. Paste it into about:config's search box."))
+    } else {
+        Err(format!("Couldn't copy it. The setting is {SITE_NAMES_SETTING}."))
+    }
+}
+
+/// Ask a Firefox-family browser over Apple Events to open one of its about:
+/// pages (`open` doesn't know the about: scheme). False if it didn't accept.
+fn ask_gecko_to_open(app: &str, page: &str) -> bool {
     let tell = format!("tell application \"{}\"", app.replace(['\\', '"'], ""));
-    let asked = run_with_timeout(
+    let open = format!("open location \"{}\"", page.replace(['\\', '"'], ""));
+    run_with_timeout(
         std::process::Command::new("osascript").args([
             "-e",
             "with timeout of 5 seconds",
@@ -548,27 +608,25 @@ fn open_gecko_processes_page(app: &str, name: &str) -> String {
             "-e",
             "activate",
             "-e",
-            "open location \"about:processes\"",
+            &open,
             "-e",
             "end tell",
             "-e",
             "end timeout",
         ]),
         Duration::from_secs(7),
-    );
+    )
+}
+
+/// Ask a Firefox-family browser to open about:processes, with the address
+/// on the clipboard as a fallback.
+fn open_gecko_processes_page(app: &str, name: &str) -> String {
+    let asked = ask_gecko_to_open(app, "about:processes");
     if asked {
         format!("Asked {name} to open about:processes. If no tab appeared, type about:processes in its address bar.")
     } else {
         // Only now is the clipboard worth taking over.
-        let mut pbcopy = std::process::Command::new("pbcopy");
-        pbcopy.stdin(std::process::Stdio::piped());
-        if let Ok(mut child) = pbcopy.spawn() {
-            use std::io::Write as _;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(b"about:processes");
-            }
-            let _ = child.wait();
-        }
+        copy("about:processes");
         let _ = run_with_timeout(std::process::Command::new("open").args(["-a", app]), Duration::from_secs(5));
         format!(
             "{name} didn't accept the request. If you declined to let Tab Guard control it, allow it in System Settings › \
@@ -707,12 +765,15 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_view,
+            get_closes,
             save_config,
             close_tab,
             set_spared,
             get_autostart,
             set_autostart,
             open_about_processes,
+            open_about_config,
+            copy_site_setting,
             open_link,
             check_for_updates,
             fit_window
@@ -766,6 +827,8 @@ pub fn run() {
         // Opening Tab Guard again (from Spotlight or Applications) while it's
         // running shows the window.
         RunEvent::Reopen { .. } => show_window(app),
+        // Quitting: keep the records of closes still waiting to settle.
+        RunEvent::Exit => app.state::<Arc<Shared>>().guard.lock().unwrap().flush_closes(),
         _ => {}
     });
 }
@@ -925,6 +988,7 @@ mod tests {
             app: String::new(),
             total_mb,
             tab_count: 0,
+            sites: false,
         };
         let mut s = snap(9625, 0, 0);
         s.browsers = vec![b(1, "Firefox", 7270)];
@@ -940,6 +1004,14 @@ mod tests {
             "In Google Chrome, choose Window › Task Manager. It lists each tab with its process ID."
         );
         assert!(task_manager_hint("Brave Browser").starts_with("Open Brave Browser's Task Manager"));
+    }
+
+    #[test]
+    fn the_notification_names_the_site_when_its_known() {
+        let mut c = guard::Closed { pid: 7, mem_mb: 2150, browser: "Firefox".into(), site: None };
+        assert!(close_notice(&c).starts_with("Closed a Firefox tab process using 2.1 GB. "));
+        c.site = Some("linkedin.com".into());
+        assert!(close_notice(&c).starts_with("Closed a Firefox tab process (linkedin.com) using 2.1 GB. "));
     }
 
     #[test]

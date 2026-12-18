@@ -138,7 +138,8 @@
       lose. One process can hold several tabs from the same site, so closing it crashes all of them. A tab
       that notifies you, like WhatsApp Web or Gmail, goes quiet once it's closed until you go back and
       reload it: spare its process in the window, or have Tab Guard tell you when it closes a tab. It
-      judges by memory alone, and can't tell which website a process is. The
+      judges by memory alone, and can't tell which website a process is unless you set Firefox to
+      label its processes; then it shows you which sites keep getting closed. The
       <a href="https://github.com/AllenBW/tab-guard#limitations-read-before-turning-on-closing">README</a>
       lists the rest.
     </p>
@@ -146,8 +147,9 @@
     <h2>Nothing leaves your Mac</h2>
     <div class="plain">
       <p>
-        Tab Guard doesn't track anything. No analytics, no telemetry, no account, no identifier. It never sees
-        which website runs in which tab. It's a tool for the sake of a tool: it does one job, on your Mac, and
+        Tab Guard doesn't track anything. No analytics, no telemetry, no account, no identifier. It doesn't see
+        which website runs in which tab unless you tell Firefox to label its processes, and what it
+        records then stays on your Mac. It's a tool for the sake of a tool: it does one job, on your Mac, and
         sends nothing anywhere.
       </p>
       <p>
