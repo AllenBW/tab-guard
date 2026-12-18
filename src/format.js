@@ -136,9 +136,11 @@ export function rowBadges(r, names, several) {
   return [{ text: KIND_LABEL[r.kind] }, { text: browser, browser: true }];
 }
 
-/** How the Spare and Close buttons name a tab process for screen readers. */
+/** How the Spare and Close buttons name a tab process for screen readers,
+ *  with its site when the browser says which it is. */
 export function tabLabel(r, names, several) {
-  return `${several ? `${names[r.browser] ?? "Browser"} ` : ""}tab process ${r.pid} (${mbOrGb(r.mem_mb)})`;
+  const size = r.site ? `${r.site}, ${mbOrGb(r.mem_mb)}` : mbOrGb(r.mem_mb);
+  return `${several ? `${names[r.browser] ?? "Browser"} ` : ""}tab process ${r.pid} (${size})`;
 }
 
 /** The headline: "Firefox is using…", or "Your browsers are using…". */
@@ -180,6 +182,111 @@ export function limitChoice(targets, current) {
 /** The picker's buttons, as [key, label, class]. */
 export const limitChoices = (targets) =>
   targets.map((t) => [t.key, t.running ? shortName(t.name) : `${shortName(t.name)} (not running)`, t.running ? "" : "not-running"]);
+
+// ---------------------------------------------------------------- closed tabs
+
+/** The middle value, or null for none. */
+export function median(values) {
+  const v = values.filter((x) => x != null).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const mid = v.length >> 1;
+  return v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+}
+
+/** "just now", "12m ago", "3h 5m ago", "4d ago". */
+export function ago(at, now = Date.now() / 1000) {
+  const secs = Math.max(0, Math.floor(now - at));
+  return secs < 60 ? "just now" : `${duration(secs)} ago`;
+}
+
+/** The record of closes added up by site, most closed first. A site that
+ *  isn't known is grouped by its browser. Sizes, growth and life are
+ *  medians, so one odd close doesn't skew them; `freed_mb` is how far the
+ *  browser's total fell just after, where that was measured. */
+export function closeGroups(records, now = Date.now() / 1000) {
+  const weekAgo = now - WEEK_SECS;
+  const groups = new Map();
+  for (const r of records) {
+    const key = JSON.stringify([r.browser, r.site ?? null]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  return [...groups.values()]
+    .map((rs) => ({
+      site: rs[0].site ?? null,
+      browser: rs[0].browser,
+      count: rs.length,
+      week: rs.filter((r) => r.at >= weekAgo).length,
+      why: Object.fromEntries(["per-tab", "whole-browser", "user"].map((w) => [w, rs.filter((r) => r.why === w).length])),
+      last: Math.max(...rs.map((r) => r.at)),
+      mem_mb: Math.round(median(rs.map((r) => r.mem_mb))),
+      growth_mb_per_min: median(rs.map((r) => r.growth_mb_per_min)),
+      age_secs: Math.round(median(rs.map((r) => r.age_secs))),
+      freed_mb: median(rs.map((r) => (r.browser_after_mb == null ? null : r.browser_mb - r.browser_after_mb))),
+    }))
+    .sort((a, b) => b.week - a.week || b.count - a.count || b.last - a.last);
+}
+
+const WEEK_SECS = 7 * 24 * 3600;
+
+/** A site closed this often in a week is pointed out. */
+export const REPEAT_CLOSES = 2;
+
+/** "3 times", "twice", "once". */
+const times = (n) => (n === 1 ? "once" : n === 2 ? "twice" : `${n} times`);
+
+/** A sentence about the site closed most this week, if one keeps coming
+ *  back: how often, how soon after starting and how fast it was growing.
+ *  `groups` come from `closeGroups`, most closed first. */
+export function topSite(groups) {
+  const g = groups.find((g) => g.site && g.week >= REPEAT_CLOSES);
+  if (!g) return "";
+  const grew = g.growth_mb_per_min >= 1 ? `, growing ${Math.round(g.growth_mb_per_min)} MB a minute` : "";
+  return `${g.site} was closed ${times(g.week)} this week, typically at ${mbOrGb(g.mem_mb)}, ${duration(g.age_secs)} after its process started${grew}.`;
+}
+
+/** The note on a process whose site keeps getting closed, or null. `counts`
+ *  maps each site to its closes this week. */
+export function repeatNote(site, counts) {
+  const n = site ? (counts?.[site] ?? 0) : 0;
+  return n >= REPEAT_CLOSES ? `closed ${n}× this week` : null;
+}
+
+/** The Firefox-family browsers that could name their sites and don't yet:
+ *  the ones the tip is about. None once the tip has been put away. */
+export function siteTipBrowsers(config, s) {
+  if (config.site_tip_dismissed) return [];
+  return (s.browsers ?? []).filter((b) => b.family === "gecko" && b.tab_count > 0 && !b.sites);
+}
+
+/** The Firefox-family browsers running, for the how-to's buttons. */
+export const geckoBrowsers = (s) => (s.browsers ?? []).filter((b) => b.family === "gecko");
+
+const WHY = { "per-tab": "per-tab limit", "whole-browser": "whole-browser limit", user: "by you" };
+
+/** What a group was closed for: "per-tab limit", or with counts when
+ *  there's more than one reason: "per-tab limit 12, by you 1". */
+export function whyText(why) {
+  const used = Object.keys(WHY).filter((w) => why[w]);
+  return used.map((w) => (used.length > 1 ? `${WHY[w]} ${why[w]}` : WHY[w])).join(", ");
+}
+
+/** How far the browser's total fell after a close: "0.8 GB", "nothing" when
+ *  it didn't fall, "—" when it wasn't measured. */
+export function freedText(mb) {
+  if (mb == null) return "—";
+  return mb >= 1 ? mbOrGb(Math.round(mb)) : "nothing";
+}
+
+/** The line above the table: "8 closes since Dec 2", and how many more are
+ *  on record when the window shows only the newest. */
+export function closesSummary(records, total) {
+  if (!records.length) return "";
+  const since = new Date(Math.min(...records.map((r) => r.at)) * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+  const n = records.length;
+  const shown = `${n} close${n === 1 ? "" : "s"} since ${since}`;
+  return total > n ? `The newest ${shown} (${total} on record)` : shown;
+}
 
 /** Escape text for innerHTML. */
 export const esc = (s) =>

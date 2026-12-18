@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0
+
+- Tab Guard can now say which sites keep getting closed. Firefox and the browsers built on it can
+  label each tab process with its site; when one is running without that, the window says so and
+  **Show me how** walks through the one setting (`fission.processSiteNames` in about:config), with
+  a button that opens about:config for you. Chrome-family browsers have no such setting.
+- With sites on, each process in the list shows its site, a site closed twice or more in a week is
+  marked on its process ("closed 4× this week"), and **Activity › Closed tabs** leads with the
+  site that keeps coming back: how often, at what size, how soon after it started and how fast it
+  was growing.
+- Every close is recorded on your Mac with what the process was doing: its size and peak, how fast
+  it was growing, how long it had run, its last five minutes of memory, the limit it crossed and
+  what the close freed. **Activity › Closed tabs** adds the records up. They're kept in
+  `closes.jsonl` beside the settings, one line of JSON per close.
+- The activity log and the notification name the site of a tab they flag or close. Before this
+  version, turning Firefox's setting on made Tab Guard stop seeing those processes as tabs.
+- The browser filter above the process list and the "Limits for" picker keep showing which choice
+  is selected after the window refreshes.
+
 ## 1.0.1
 
 - A browser that updated itself while it was open is recognised again. Chrome keeps a hard link

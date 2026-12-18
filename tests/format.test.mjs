@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   gb, mbOrGb, duration, growth, summaryParts, shortName, bannerText, settingsToConfig, limitsFor, esc,
   keptFilter, filterRows, filterChoices, rowBadges, tabLabel, limitChoice, limitChoices, headline, whichSite,
-  pauseEnd,
+  pauseEnd, median, ago, closeGroups, whyText, freedText, closesSummary, topSite, repeatNote, siteTipBrowsers,
 } from "../src/format.js";
 
 const config = {
@@ -213,4 +213,118 @@ test("a timed pause says when it ends", () => {
   const paused = { ...config, enabled: false, paused_until: at(28, 14, 48) };
   assert.match(bannerText(paused, { over: 0 }, now), new RegExp(`^Tab Guard is paused until ${clockAt(new Date(at(28, 14, 48) * 1000))}, then turns itself back on\\.`));
   assert.match(bannerText({ ...paused, paused_until: null }, { over: 0 }, now), /until you turn it back on/);
+});
+
+// ---------------------------------------------------------------- closed tabs
+
+const NOW = 1_797_600_000;
+const closed = (minsAgo, site, why, mem_mb, age_secs, growth_mb_per_min, browser_mb, browser_after_mb, browser = "Firefox") =>
+  ({ at: NOW - minsAgo * 60, browser, site, pid: 1, why, mem_mb, peak_mb: mem_mb, age_secs, growth_mb_per_min, browser_mb, browser_after_mb });
+
+test("a tab process is named with its site when it's known", () => {
+  const names = { 1: "Firefox", 2: "Firefox Nightly" };
+  assert.equal(tabLabel({ pid: 7, browser: 1, mem_mb: 2253, site: "linkedin.com" }, names, false), "tab process 7 (linkedin.com, 2.2 GB)");
+  assert.equal(tabLabel({ pid: 7, browser: 2, mem_mb: 796, site: null }, names, true), "Firefox Nightly tab process 7 (796 MB)");
+});
+
+test("the middle value", () => {
+  assert.equal(median([3, 1, 2]), 2);
+  assert.equal(median([4, 1, 2, 3]), 2.5);
+  assert.equal(median([5, null, undefined]), 5);
+  assert.equal(median([]), null);
+});
+
+test("how long ago", () => {
+  assert.equal(ago(NOW - 20, NOW), "just now");
+  assert.equal(ago(NOW - 12 * 60, NOW), "12m ago");
+  assert.equal(ago(NOW - 3 * 3600 - 300, NOW), "3h 5m ago");
+  assert.equal(ago(NOW - 4 * 86400, NOW), "4d ago");
+  assert.equal(ago(NOW + 30, NOW), "just now", "a clock that moved back");
+});
+
+test("closes add up by site, most closed first", () => {
+  const groups = closeGroups(records(), NOW);
+  assert.deepEqual(groups.map((g) => [g.site, g.browser, g.week, g.count]), [
+    ["linkedin.com", "Firefox", 3, 3],
+    ["youtube.com", "Firefox", 1, 1],
+    [null, "Firefox", 1, 1],
+    ["old.example", "Firefox", 0, 4],
+    [null, "Google Chrome", 0, 1],
+  ], "this week's closes come first, whatever the all-time count");
+  const [linkedin, , unknown] = groups;
+  assert.deepEqual(linkedin.why, { "per-tab": 2, "whole-browser": 0, user: 1 });
+  assert.equal(linkedin.last, NOW - 600);
+  // Medians: one odd close doesn't move them much.
+  assert.deepEqual([linkedin.mem_mb, linkedin.age_secs, linkedin.growth_mb_per_min], [2100, 340, 380]);
+  assert.equal(linkedin.freed_mb, 2200, "of the two that were measured");
+  assert.equal(unknown.freed_mb, -50, "the browser grew instead");
+  assert.deepEqual(closeGroups([]), []);
+});
+
+test("the site that keeps coming back gets a sentence", () => {
+  assert.equal(
+    topSite(closeGroups(records(), NOW)),
+    "linkedin.com was closed 3 times this week, typically at 2.1 GB, 5m after its process started, growing 380 MB a minute.",
+  );
+  const twice = [closed(10, "a.example", "whole-browser", 900, 7200, 0, 1, 1), closed(20, "a.example", "whole-browser", 900, 7200, 0, 1, 1)];
+  assert.equal(topSite(closeGroups(twice, NOW)), "a.example was closed twice this week, typically at 900 MB, 2h 0m after its process started.");
+  // Once isn't a pattern, and a browser without site names has nothing to name.
+  assert.equal(topSite(closeGroups(twice.slice(1), NOW)), "");
+  assert.equal(topSite(closeGroups(twice.map((r) => ({ ...r, site: null })), NOW)), "");
+  assert.equal(topSite(closeGroups(twice, NOW + 8 * 86400)), "", "last week's closes don't count");
+});
+
+test("a process whose site keeps getting closed says so", () => {
+  const counts = { "linkedin.com": 4, "example.org": 1 };
+  assert.equal(repeatNote("linkedin.com", counts), "closed 4× this week");
+  assert.equal(repeatNote("example.org", counts), null);
+  assert.equal(repeatNote("other.example", counts), null);
+  assert.equal(repeatNote(null, counts), null);
+  assert.equal(repeatNote("linkedin.com", undefined), null);
+});
+
+test("the tip is for Firefoxes that don't name their sites yet", () => {
+  const fx = { id: 1, name: "Firefox", family: "gecko", tab_count: 9, sites: false };
+  const chrome = { id: 2, name: "Google Chrome", family: "chromium", tab_count: 9, sites: false };
+  const s = { browsers: [fx, chrome] };
+  assert.deepEqual(siteTipBrowsers({}, s), [fx]);
+  assert.deepEqual(siteTipBrowsers({ site_tip_dismissed: true }, s), []);
+  assert.deepEqual(siteTipBrowsers({}, { browsers: [{ ...fx, sites: true }, chrome] }), []);
+  assert.deepEqual(siteTipBrowsers({}, { browsers: [{ ...fx, tab_count: 0 }] }), [], "nothing to name yet");
+  assert.deepEqual(siteTipBrowsers({}, { browsers: [] }), []);
+});
+
+function records() {
+  return [
+    closed(10, "linkedin.com", "per-tab", 2400, 300, 400, 9000, 6800),
+    closed(95, "youtube.com", "whole-browser", 900, 20000, 2, 8400, 8300),
+    closed(22, "linkedin.com", "per-tab", 2100, 340, 380, 8900, 6700),
+    closed(200, "linkedin.com", "user", 1500, 900, 120, 8000, null),
+    closed(3000, null, "whole-browser", 760, 30100, 0, 8300, 8350),
+    closed(30000, null, "per-tab", 2300, 7000, 55, 3100, 800, "Google Chrome"),
+    ...[20000, 21000, 22000, 23000].map((m) => closed(m, "old.example", "per-tab", 2100, 600, 90, 9000, 7000)),
+  ];
+}
+
+test("what a group was closed for", () => {
+  assert.equal(whyText({ "per-tab": 4, "whole-browser": 0, user: 0 }), "per-tab limit");
+  assert.equal(whyText({ "per-tab": 0, "whole-browser": 2, user: 0 }), "whole-browser limit");
+  assert.equal(whyText({ "per-tab": 12, "whole-browser": 0, user: 1 }), "per-tab limit 12, by you 1");
+});
+
+test("what a close freed", () => {
+  assert.equal(freedText(2200), "2.1 GB");
+  assert.equal(freedText(412.4), "412 MB");
+  assert.equal(freedText(0), "nothing");
+  assert.equal(freedText(-50), "nothing");
+  assert.equal(freedText(null), "—");
+});
+
+test("the line above the closes", () => {
+  const records = [closed(10, null, "per-tab", 1, 1, 1, 1, 1), closed(3000, null, "per-tab", 1, 1, 1, 1, 1)];
+  const since = new Date((NOW - 3000 * 60) * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+  assert.equal(closesSummary(records, 2), `2 closes since ${since}`);
+  assert.equal(closesSummary(records, 707), `The newest 2 closes since ${since} (707 on record)`);
+  assert.match(closesSummary(records.slice(0, 1), 1), /^1 close since /);
+  assert.equal(closesSummary([], 0), "");
 });

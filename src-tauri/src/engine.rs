@@ -155,7 +155,7 @@ mod tests {
     use super::*;
 
     fn tab(pid: u32, mem_mb: u64, cpu: f32) -> Proc {
-        Proc { pid, browser: 0, kind: Kind::Tab, mem_mb, cpu, age_secs: 600, growth_mb_per_min: 0.0 }
+        Proc { pid, browser: 0, kind: Kind::Tab, mem_mb, cpu, age_secs: 600, growth_mb_per_min: 0.0, peak_mb: mem_mb, site: None, trail: Vec::new() }
     }
 
     fn browser(id: u32, name: &str) -> Browser {

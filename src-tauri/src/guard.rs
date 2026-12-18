@@ -1,18 +1,25 @@
 //! Tab Guard's state between checks: settings, spared tabs, the activity
-//! log, the cooldown, and the whole-browser limit's back-off for each
-//! browser. `pass` runs one check's bookkeeping. Nothing here touches Tauri,
+//! log, the record of closes, the cooldown, and the whole-browser limit's
+//! back-off for each browser. `pass` runs one check's bookkeeping. Nothing here touches Tauri,
 //! so it can be tested directly.
 
+use crate::closes::{CloseLog, CloseRecord, Why};
 use crate::config::Config;
 use crate::engine::{self, gb, Row, Status};
 use crate::sampler::{Browser, Family, Kind, Proc};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const MAX_EVENTS: usize = 300;
+
+/// A close's record waits this long for its browser's total to be read
+/// again, so it can say what the close freed: at the first check after, about
+/// 15 seconds later with the window closed. Long enough for the process to be
+/// gone (it's forced after 3 seconds), short enough that little else changes.
+pub const SETTLE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
@@ -34,7 +41,14 @@ pub struct BrowserSummary {
     pub app: String,
     pub total_mb: u64,
     pub tab_count: usize,
+    /// Whether it names its tab processes after their sites (see
+    /// `sampler::gecko_content`): true once any of them carries one.
+    pub sites: bool,
 }
+
+/// How far back each site's closes are counted, for the process list to
+/// point out the ones that keep coming back: a week.
+pub const REPEAT_WINDOW_SECS: u64 = 7 * 24 * 3600;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
@@ -75,6 +89,22 @@ pub struct View {
     pub events: Vec<Event>,
     pub spared: Vec<u32>,
     pub log_path: String,
+    /// Goes up whenever the record of closes changes, so the window knows
+    /// when to ask for it again.
+    pub closes_rev: u64,
+    pub closes_path: String,
+    /// How often each site was closed in the last week, for the process
+    /// list to point out the ones that keep coming back.
+    pub site_closes: BTreeMap<String, usize>,
+}
+
+/// The record of closes, for the window.
+#[derive(Serialize)]
+pub struct ClosesView {
+    /// Newest first, up to the number asked for.
+    pub records: Vec<CloseRecord>,
+    /// How many are kept in all.
+    pub total: usize,
 }
 
 /// What a pass closed, for the caller to report.
@@ -84,6 +114,16 @@ pub struct Closed {
     pub mem_mb: u64,
     /// The name of the browser it belonged to.
     pub browser: String,
+    /// The site it held, if the browser said.
+    pub site: Option<String>,
+}
+
+/// "linkedin.com, 2.1 GB", or just "2.1 GB" when the site isn't known.
+fn sized(p: &Proc) -> String {
+    match &p.site {
+        Some(site) => format!("{site}, {}", gb(p.mem_mb)),
+        None => gb(p.mem_mb),
+    }
 }
 
 /// The whole-browser limit's state for one browser.
@@ -113,6 +153,12 @@ pub struct Guard {
     limits: HashMap<u32, TotalLimit>,
     /// The browsers seen in the latest check.
     browsers: Vec<Browser>,
+    closes: CloseLog,
+    /// Closes whose records are waiting out `SETTLE`: (when, browser id, record).
+    settling: Vec<(Instant, u32, CloseRecord)>,
+    closes_rev: u64,
+    /// A failure to write the record has been logged; once is enough.
+    closes_failed: bool,
     pub snapshot: Snapshot,
 }
 
@@ -161,10 +207,15 @@ pub fn local_time(unix: u64) -> String {
 
 impl Guard {
     pub fn new(config: Config, config_dir: Option<PathBuf>, log_path: Option<PathBuf>) -> Self {
+        let closes = CloseLog::load(config_dir.as_ref().map(|d| d.join("closes.jsonl")));
         Guard {
             config,
             config_dir,
             log_path,
+            closes,
+            settling: Vec::new(),
+            closes_rev: 0,
+            closes_failed: false,
             spared: HashSet::new(),
             events: VecDeque::new(),
             logged: HashSet::new(),
@@ -254,6 +305,81 @@ impl Guard {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Start the record of a close. It's kept once `SETTLE` has passed.
+    fn record_close(&mut self, p: &Proc, why: Why, limit_mb: Option<u64>, browser_mb: u64, browser_tabs: usize, now: Instant) {
+        let tenth = |x: f64| (x * 10.0).round() / 10.0;
+        let record = CloseRecord {
+            at: unix_now(),
+            browser: self.browsers.iter().find(|b| b.id == p.browser).map_or("Browser".into(), |b| b.name.clone()),
+            site: p.site.clone(),
+            pid: p.pid,
+            why,
+            limit_mb,
+            mem_mb: p.mem_mb,
+            peak_mb: p.peak_mb,
+            cpu: tenth(p.cpu as f64) as f32,
+            age_secs: p.age_secs,
+            growth_mb_per_min: tenth(p.growth_mb_per_min),
+            trail: p.trail.clone(),
+            browser_mb,
+            browser_tabs,
+            browser_after_mb: None,
+        };
+        self.settling.push((now, p.browser, record));
+        self.closes_rev += 1;
+    }
+
+    fn keep_record(&mut self, record: CloseRecord) {
+        self.closes_rev += 1;
+        if let Err(e) = self.closes.push(record) {
+            if !std::mem::replace(&mut self.closes_failed, true) {
+                self.push_event("info", format!("Couldn't write the record of closes: {e}"));
+            }
+        }
+    }
+
+    /// Keep the records that have waited out `SETTLE`, with what their
+    /// browsers use now (`totals`, by browser id).
+    fn settle(&mut self, totals: &HashMap<u32, u64>, now: Instant) {
+        let (due, waiting) =
+            std::mem::take(&mut self.settling).into_iter().partition(|(at, ..)| now.duration_since(*at) >= SETTLE);
+        self.settling = waiting;
+        for (_, browser, mut record) in due {
+            record.browser_after_mb = totals.get(&browser).copied();
+            self.keep_record(record);
+        }
+    }
+
+    /// Keep the records still waiting, as they are. For when Tab Guard quits.
+    pub fn flush_closes(&mut self) {
+        for (_, _, record) in std::mem::take(&mut self.settling) {
+            self.keep_record(record);
+        }
+    }
+
+    /// How many times each known site was closed in the `REPEAT_WINDOW_SECS`
+    /// before `now_unix`.
+    pub fn site_closes(&self, now_unix: u64) -> BTreeMap<String, usize> {
+        let since = now_unix.saturating_sub(REPEAT_WINDOW_SECS);
+        let waiting = self.settling.iter().map(|(_, _, r)| r);
+        // Newest first, so the walk stops at the first record that's too old.
+        let recent = waiting.chain(self.closes.newest().take_while(|r| r.at >= since));
+        let mut counts = BTreeMap::new();
+        for site in recent.filter(|r| r.at >= since).filter_map(|r| r.site.as_ref()) {
+            *counts.entry(site.clone()).or_default() += 1;
+        }
+        counts
+    }
+
+    /// The newest `limit` closes, newest first.
+    pub fn closes(&self, limit: usize) -> ClosesView {
+        let waiting = self.settling.iter().rev().map(|(_, _, r)| r);
+        ClosesView {
+            records: waiting.chain(self.closes.newest()).take(limit).cloned().collect(),
+            total: self.settling.len() + self.closes.len(),
         }
     }
 
@@ -373,6 +499,7 @@ impl Guard {
             self.push_event("info", format!("The whole-browser limit{} is back on", self.which(id)));
         }
         let totals = engine::totals(procs);
+        self.settle(&totals, now);
         // Only a closing mode builds up whole-browser closes to judge.
         if self.config.enabled && self.config.mode.closes() {
             for b in browsers {
@@ -404,24 +531,30 @@ impl Guard {
                 _ => ("warn", "Flagged"),
             };
             let name = self.tab_name(row.proc.browser, row.proc.pid);
-            self.push_event(kind, format!("{verb} {name} ({}): {reason}", gb(row.proc.mem_mb)));
+            self.push_event(kind, format!("{verb} {name} ({}): {reason}", sized(&row.proc)));
         }
 
         let mut closed = None;
         if let Some((pid, reason)) = &eval.close {
-            let (mem_mb, browser) = procs.iter().find(|p| p.pid == *pid).map_or((0, 0), |p| (p.mem_mb, p.browser));
+            let p = procs.iter().find(|p| p.pid == *pid).expect("the tab to close is one of the sampled ones");
+            let (mem_mb, browser) = (p.mem_mb, p.browser);
             close(*pid);
             self.last_close = Some(now);
+            let before = totals.get(&browser).copied().unwrap_or(0);
             if eval.close_by_total {
-                let before = totals.get(&browser).copied().unwrap_or(0);
                 let lim = self.limits.entry(browser).or_default();
                 lim.closes.push_back(now);
                 lim.unjudged = Some((now, before, mem_mb));
             }
+            let limits = self.config.limits_for(browsers.iter().find(|b| b.id == browser).map_or("", |b| &b.key));
+            let (why, limit_mb) =
+                if eval.close_by_total { (Why::WholeBrowser, limits.total_mb) } else { (Why::PerTab, limits.kill_mb) };
+            let tabs = procs.iter().filter(|q| q.browser == browser && q.kind == Kind::Tab).count();
+            self.record_close(p, why, Some(limit_mb), before, tabs, now);
             let name = self.tab_name(browser, *pid);
-            self.push_event("closed", format!("Closed {name} ({}): {reason}", gb(mem_mb)));
+            self.push_event("closed", format!("Closed {name} ({}): {reason}", sized(p)));
             let browser = browsers.iter().find(|b| b.id == browser).map_or("browser".into(), |b| b.name.clone());
-            closed = Some(Closed { pid: *pid, mem_mb, browser });
+            closed = Some(Closed { pid: *pid, mem_mb, browser, site: p.site.clone() });
         }
 
         let is_tab = |r: &&Row| r.proc.kind == Kind::Tab;
@@ -446,6 +579,7 @@ impl Guard {
                     app: b.app.clone(),
                     total_mb: totals.get(&b.id).copied().unwrap_or(0),
                     tab_count: eval.rows.iter().filter(is_tab).filter(|r| r.proc.browser == b.id).count(),
+                    sites: eval.rows.iter().any(|r| r.proc.browser == b.id && r.proc.site.is_some()),
                 })
                 .collect(),
             rows: eval.rows,
@@ -467,8 +601,11 @@ impl Guard {
             .cloned()
             .ok_or("That tab process is gone, or isn't a browser tab")?;
         close(pid);
+        let summary = self.snapshot.browsers.iter().find(|b| b.id == row.proc.browser);
+        let (browser_mb, tabs) = summary.map_or((0, 0), |b| (b.total_mb, b.tab_count));
+        self.record_close(&row.proc, Why::User, None, browser_mb, tabs, Instant::now());
         let name = self.tab_name(row.proc.browser, pid);
-        self.push_event("closed", format!("You closed {name} ({})", gb(row.proc.mem_mb)));
+        self.push_event("closed", format!("You closed {name} ({})", sized(&row.proc)));
         Ok(())
     }
 
@@ -503,6 +640,9 @@ impl Guard {
             events: self.events.iter().cloned().collect(),
             spared: self.spared.iter().copied().collect(),
             log_path: self.log_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            closes_rev: self.closes_rev,
+            closes_path: self.closes.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            site_closes: self.site_closes(unix_now()),
         }
     }
 }
@@ -513,7 +653,23 @@ mod tests {
     use crate::config::Mode;
 
     fn tab(pid: u32, mem_mb: u64) -> Proc {
-        Proc { pid, browser: 0, kind: Kind::Tab, mem_mb, cpu: 0.0, age_secs: 60, growth_mb_per_min: 0.0 }
+        Proc {
+            pid,
+            browser: 0,
+            kind: Kind::Tab,
+            mem_mb,
+            cpu: 0.0,
+            age_secs: 60,
+            growth_mb_per_min: 0.0,
+            peak_mb: mem_mb,
+            site: None,
+            trail: vec![(0, mem_mb)],
+        }
+    }
+
+    /// A tab process Firefox has named after its site.
+    fn site_tab(pid: u32, mem_mb: u64, site: &str) -> Proc {
+        Proc { site: Some(site.into()), ..tab(pid, mem_mb) }
     }
 
     fn browser(id: u32, name: &str) -> Browser {
@@ -576,8 +732,132 @@ mod tests {
     fn pass_reports_what_it_closed() {
         let mut g = guard(Mode::WarnThenClose);
         let closed = g.pass(&[tab(7, 2100)], &firefox(), Instant::now(), &mut |_| {});
-        assert_eq!(closed, Some(Closed { pid: 7, mem_mb: 2100, browser: "Firefox".into() }));
+        assert_eq!(closed, Some(Closed { pid: 7, mem_mb: 2100, browser: "Firefox".into(), site: None }));
         assert!(g.events().next().unwrap().text.contains("Closed tab process 7 (2.1 GB)"));
+    }
+
+    #[test]
+    fn a_known_site_is_named_in_the_log_and_the_report() {
+        let mut g = guard(Mode::WarnThenClose);
+        let t = Instant::now();
+        let procs = [site_tab(7, 2100, "linkedin.com"), site_tab(8, 1100, "example.org")];
+        let closed = g.pass(&procs, &firefox(), t, &mut |_| {}).unwrap();
+        assert_eq!(closed.site.as_deref(), Some("linkedin.com"));
+        let texts: Vec<&str> = g.events().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Closed tab process 7 (linkedin.com, 2.1 GB): Over the 2.0 GB per-tab limit",
+                "Flagged tab process 8 (example.org, 1.1 GB): Past the 1.0 GB warning level",
+            ]
+        );
+        g.close_by_user(8, &mut |_| {}).unwrap();
+        assert_eq!(g.events().next().unwrap().text, "You closed tab process 8 (example.org, 1.1 GB)");
+    }
+
+    #[test]
+    fn a_close_is_recorded_with_what_it_freed() {
+        let mut g = guard(Mode::Close);
+        let t = Instant::now();
+        let big = Proc {
+            cpu: 41.26,
+            age_secs: 310,
+            growth_mb_per_min: 380.04,
+            peak_mb: 2300,
+            trail: vec![(60, 1700), (0, 2100)],
+            ..site_tab(7, 2100, "linkedin.com")
+        };
+        let main = Proc { kind: Kind::Main, ..tab(1, 900) };
+        assert_eq!(run(&mut g, &[big, tab(8, 500), main.clone()], t), [7]);
+        // Listed straight away, before what it freed is known.
+        let view = g.closes(10);
+        assert_eq!((view.total, view.records.len()), (1, 1));
+        assert_eq!(view.records[0].browser_after_mb, None);
+        let rev = g.view().closes_rev;
+
+        // Too soon to tell; then the first check after SETTLE reads the total again.
+        run(&mut g, &[tab(8, 500), main.clone()], t + secs(3));
+        assert_eq!(g.closes(10).records[0].browser_after_mb, None);
+        run(&mut g, &[tab(8, 520), main], t + secs(15));
+        let r = g.closes(10).records.remove(0);
+        assert!(g.view().closes_rev > rev, "the window is told to read it again");
+        assert!(r.at > 0);
+        assert_eq!(
+            CloseRecord { at: 0, ..r },
+            CloseRecord {
+                at: 0,
+                browser: "Firefox".into(),
+                site: Some("linkedin.com".into()),
+                pid: 7,
+                why: Why::PerTab,
+                limit_mb: Some(2048),
+                mem_mb: 2100,
+                peak_mb: 2300,
+                cpu: 41.3,
+                age_secs: 310,
+                growth_mb_per_min: 380.0,
+                trail: vec![(60, 1700), (0, 2100)],
+                browser_mb: 3500,
+                browser_tabs: 2,
+                browser_after_mb: Some(1420),
+            }
+        );
+    }
+
+    #[test]
+    fn whole_browser_and_user_closes_are_recorded_too() {
+        let mut g = guard(Mode::Close);
+        let t = Instant::now();
+        assert_eq!(run(&mut g, &crowd(&[], 0), t), [1]);
+        g.close_by_user(2, &mut |_| {}).unwrap();
+        // Firefox quits before either has settled: nothing to say about what they freed.
+        g.pass(&[], &[], t + secs(20), &mut |_| {});
+        let view = g.closes(10);
+        let got: Vec<_> = view.records.iter().map(|r| (r.pid, r.why, r.limit_mb, r.browser_mb, r.browser_after_mb)).collect();
+        assert_eq!(got, [(2, Why::User, None, 10800, None), (1, Why::WholeBrowser, Some(8192), 10800, None)]);
+        assert_eq!(view.records[0].browser_tabs, 12);
+        assert_eq!(g.closes(1).records.len(), 1);
+        assert_eq!(g.closes(1).total, 2);
+    }
+
+    #[test]
+    fn counts_each_sites_closes_this_week() {
+        let mut g = guard(Mode::Close);
+        let t = Instant::now();
+        for i in 0..3u64 {
+            let procs = [site_tab(10 + i as u32, 2100, "linkedin.com"), site_tab(50, 300, "example.org"), tab(60, 300)];
+            run(&mut g, &procs, t + secs(61 * i));
+        }
+        g.close_by_user(50, &mut |_| {}).unwrap();
+        g.close_by_user(60, &mut |_| {}).unwrap();
+        let now = unix_now();
+        let counts = g.site_closes(now);
+        assert_eq!(counts.get("linkedin.com"), Some(&3), "settled or still waiting");
+        assert_eq!(counts.get("example.org"), Some(&1));
+        assert_eq!(counts.len(), 2, "a close without a site isn't counted");
+        assert_eq!(g.view().site_closes, counts);
+        assert!(g.site_closes(now + REPEAT_WINDOW_SECS + 60).is_empty(), "a week later they've aged out");
+        // The window is told which browsers name their sites.
+        assert!(g.snapshot.browsers[0].sites);
+        run(&mut g, &[tab(60, 300)], t + secs(400));
+        assert!(!g.snapshot.browsers[0].sites);
+    }
+
+    #[test]
+    fn quitting_keeps_the_records_still_waiting() {
+        let dir = std::env::temp_dir().join(format!("tab-guard-quit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut g = Guard::new(Config { mode: Mode::Close, ..Config::default() }, Some(dir.clone()), None);
+        run(&mut g, &[site_tab(7, 2100, "linkedin.com")], Instant::now());
+        assert!(!dir.join("closes.jsonl").exists(), "not written until it settles");
+        g.flush_closes();
+        let text = std::fs::read_to_string(dir.join("closes.jsonl")).unwrap();
+        assert!(text.contains(r#""site":"linkedin.com""#) && text.contains(r#""browser_after_mb":null"#), "{text}");
+        // The next launch reads it back.
+        let g = Guard::new(Config::default(), Some(dir.clone()), None);
+        assert_eq!(g.closes(10).records[0].pid, 7);
+        assert!(g.view().closes_path.ends_with("closes.jsonl"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

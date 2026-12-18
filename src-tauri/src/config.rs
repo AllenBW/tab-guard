@@ -84,6 +84,8 @@ pub struct Config {
     pub auto_update: bool,
     /// The user has seen the welcome card in the window.
     pub welcomed: bool,
+    /// The user has put away the tip that Firefox can name each process's site.
+    pub site_tip_dismissed: bool,
     /// Limits for particular browsers, by `Browser::key`. A copy
     /// without its own uses the limits above.
     pub browser_limits: BTreeMap<String, Limits>,
@@ -108,6 +110,7 @@ impl Default for Config {
             notify_on_close: false,
             auto_update: true,
             welcomed: false,
+            site_tip_dismissed: false,
             browser_limits: BTreeMap::new(),
         }
     }
@@ -208,6 +211,7 @@ mod tests {
         assert_eq!(c.warn_mb, Config::default().warn_mb);
         assert_eq!((c.total_backoff_mins, c.total_max_per_hour), (15, 3), "settings saved before these existed");
         assert!(!c.welcomed, "older installs see the welcome too");
+        assert!(!c.site_tip_dismissed, "and the tip about site names");
         std::fs::remove_dir_all(d).unwrap();
     }
 

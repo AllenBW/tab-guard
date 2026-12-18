@@ -191,9 +191,33 @@ tr:last-child td { border-bottom: none; }
   display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px;
   background: var(--badge); color: var(--text); margin-left: 6px;
 }
-.proc { white-space: nowrap; }
+/* The process ID, its labels and its site wrap as whole pieces when the row is short of room. */
+.proc { line-height: 1.7; }
+.proc > * { white-space: nowrap; }
 .kind.browser { background: none; border: 1px solid var(--border); color: var(--muted); }
 .about-processes { color: var(--muted); }
+/* The site a process holds, cut short with an ellipsis when it's long. */
+.site {
+  display: inline-block; max-width: 170px; margin-left: 8px; vertical-align: bottom;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  -webkit-user-select: text; user-select: text;
+}
+/* The Activity tab's two views each fill the panel like a panel would. */
+.view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.closes .site { margin-left: 0; max-width: 220px; }
+.closes .unknown { color: var(--muted); }
+.kind.repeat { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+.top-site { margin: 0 0 8px; }
+/* A suggestion above the process list, with its buttons kept together. */
+.tip {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 8px;
+  padding: 6px 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border);
+}
+.tip > :first-child { flex: 1 1 320px; }
+.tip-buttons { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.welcome ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
+.help-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.help-buttons:empty { display: none; }
 .status-col { min-width: 150px; }
 .pid { font-variant-numeric: tabular-nums; }
 
@@ -225,6 +249,7 @@ tr.spared .pill { background: var(--spared-soft); color: var(--spared); }
   .mem .bar, .age-col { display: none; }
   th, td { padding: 7px 8px; }
   .status-col { min-width: 130px; }
+  .site, .closes .site { max-width: 150px; }
 }
 
 /* Two groups, each on its own rows: each browser's limits (two boxes side

@@ -52,9 +52,11 @@ left alone.
   process, so closing it crashes all of them. In Chrome-family browsers a page's embedded frames
   can run in their own process; closing one breaks that part of the page.
 - **It judges by memory only.** A tab that burns CPU or battery without growing isn't closed.
-- **It can't tell which website a process is.** Browsers don't tell other apps that. It acts on
-  how much a process uses, never on which site it is; Firefox's about:processes page and Chrome's
-  chrome://process-internals page show the site behind each process ID.
+- **It can't tell which website a process is, unless Firefox is set to say.** Browsers don't tell
+  other apps that by default. It acts on how much a process uses, never on which site it is;
+  Firefox's about:processes page and Chrome's chrome://process-internals page show the site behind
+  each process ID. Firefox can label its processes with their sites: see
+  [Which sites keep getting closed](#which-sites-keep-getting-closed).
 - **Not all of a browser's memory is in its tabs.** Closing tabs can't lower that part,
   which is why the whole-browser limit backs off when closes don't help.
 - **It starts in Watch only.** Nothing is closed until you choose a closing mode, so you can see
@@ -102,8 +104,33 @@ which?** opens Firefox's about:processes page (macOS asks once whether Tab Guard
 Firefox) or chrome://process-internals in a Chrome-family browser, where each tab's frames are
 listed with their site and process ID.
 
+### Which sites keep getting closed
+
+Every close is recorded on your Mac with what the process was doing: its size and the most it
+ever used, how fast it was growing, how long it had been running, its last five minutes of memory,
+the limit it crossed, and its browser's total just before and a few seconds after. **Activity ›
+Closed tabs** adds the records up, so a site that climbs back to the limit minutes after every
+reload stands out from one that took all day.
+
+By default the records can't say which site a process held. Firefox and the browsers built on it
+can be told to label each tab process with its site: open `about:config`, set
+`fission.processSiteNames` to `true`, and restart the browser. Tab Guard points this out in its
+window while a Firefox runs without it, and **Show me how** there lists the steps and opens
+about:config for you. The process list and the activity log then name the site, Closed tabs groups
+by it, and a site closed twice or more in a week is marked on its process. Three things to know
+first:
+
+- The label is the process's name on your Mac, so other apps there can read it too (Activity
+  Monitor shows it). Private windows are never labelled.
+- Firefox labels a site's service-worker process the same way as its tabs, so Tab Guard can no
+  longer tell the two apart and treats both as tabs of that site. Closing a service worker's
+  process crashes no tab; the browser starts it again when it's needed.
+- Chrome-family browsers have no such setting. Their closes are recorded without a site.
+
 Settings: `~/Library/Application Support/local.tabguard/config.json`
 Activity log: `~/Library/Logs/Tab Guard.log`
+Record of closes: `~/Library/Application Support/local.tabguard/closes.jsonl` (one line of JSON per
+close, the newest 2,000)
 
 On first launch it opens its window with a short welcome, and turns on **Start Tab Guard when I
 log in**. To remove it: quit it from the menu bar, then delete Tab Guard from Applications,

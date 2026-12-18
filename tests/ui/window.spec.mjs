@@ -89,6 +89,11 @@ test("the process list can be filtered to one Firefox", async ({ page }) => {
   await expect(rows(page)).toHaveCount(23);
   await page.getByRole("radio", { name: "All" }).click();
   await expect(rows(page)).toHaveCount(25);
+  // The choice still shows after the next refresh redraws the window.
+  await page.getByRole("radio", { name: "Nightly" }).click();
+  await page.evaluate(() => document.querySelector("#rows tr").setAttribute("data-old", ""));
+  await expect(page.locator("#rows tr[data-old]")).toHaveCount(0, { timeout: 5000 });
+  await expect(page.getByRole("radio", { name: "Nightly" })).toHaveAttribute("aria-checked", "true");
 });
 
 test("Chrome alone: named in the headline, with its process page", async ({ page }) => {
@@ -165,6 +170,96 @@ test("keyboard focus stays put when the table refreshes", async ({ page }) => {
   await expect(spare).toBeFocused();
 });
 
+test("a process shows its site when Firefox names it", async ({ page }) => {
+  await open(page);
+  await expect(rows(page).filter({ hasText: "48983" }).locator(".site")).toHaveText("linkedin.com");
+  await expect(rows(page).filter({ hasText: "48991" }).locator(".site")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Close tab process 48983 (linkedin.com, 1.0 GB)" })).toBeVisible();
+});
+
+test("a site that keeps getting closed is pointed out on its process", async ({ page }) => {
+  await open(page);
+  await expect(rows(page).filter({ hasText: "48983" }).locator(".repeat")).toHaveText("closed 4× this week");
+  await expect(page.locator("#rows .repeat")).toHaveCount(1);
+  await expect(page.locator("#site-tip")).toBeHidden();
+});
+
+test("a Firefox that doesn't name its sites gets a tip and the steps", async ({ page }) => {
+  await open(page, "?sites=off");
+  await expect(page.locator("#rows .site")).toHaveCount(0);
+  const tip = page.locator("#site-tip");
+  await expect(tip).toContainText("Firefox can tell Tab Guard which site is in each process");
+  await page.getByRole("button", { name: "Show me how" }).click();
+  const help = page.getByRole("dialog", { name: "See which site is in each process" });
+  await expect(help).toBeVisible();
+  await expect(help).toContainText("fission.processSiteNames");
+  await help.getByRole("button", { name: "Open about:config in Firefox" }).click();
+  await expect(page.locator("#sites-help-status")).toContainText("Asked Firefox to open about:config");
+  expect(await sent(page, "open_about_config")).toEqual([{ browser: 48857 }]);
+  await help.getByRole("button", { name: "Copy the name" }).click();
+  await expect(page.locator("#sites-help-status")).toContainText("Copied fission.processSiteNames");
+  await help.getByRole("button", { name: "Done" }).click();
+  await expect(help).toBeHidden();
+  // Putting the tip away is remembered.
+  await expect(tip).toBeVisible();
+  await page.getByRole("button", { name: "Don't show this" }).click();
+  expect((await sent(page, "save_config")).at(-1).config.site_tip_dismissed).toBe(true);
+  await expect(tip).toBeHidden();
+  // The steps stay within reach from Closed tabs.
+  await tab(page, /Activity/).click();
+  await page.getByRole("radio", { name: "Closed tabs" }).click();
+  await page.getByRole("button", { name: "How to turn that on" }).click();
+  await expect(help).toBeVisible();
+});
+
+test("Chrome alone gets no tip about site names", async ({ page }) => {
+  await open(page, "?browsers=chrome");
+  await expect(page.locator("#site-tip")).toBeHidden();
+});
+
+test("closed tabs add up by site", async ({ page }) => {
+  await open(page);
+  await tab(page, /Activity/).click();
+  expect(await sent(page, "get_closes")).toEqual([]);
+  await page.getByRole("radio", { name: "Closed tabs" }).click();
+  await expect(page.locator("#events")).toBeHidden();
+  const closes = page.locator("#close-rows tr");
+  await expect(closes).toHaveCount(3);
+  await expect(closes.nth(0)).toContainText("linkedin.com");
+  const cells = (await closes.nth(0).locator("td").allTextContents()).map((t) => t.trim());
+  expect(cells).toEqual(["linkedin.com", "4", "4", "per-tab limit 3, by you 1", "10m ago", "2.1 GB", "+341 MB/min", "6m", "2.1 GB"]);
+  await expect(page.locator("#top-site")).toHaveText(
+    "linkedin.com was closed 4 times this week, typically at 2.1 GB, 6m after its process started, growing 341 MB a minute.",
+  );
+  await expect(closes.nth(1)).toContainText("Site not known");
+  await expect(closes.nth(1)).toContainText("Firefox");
+  await expect(page.locator("#closes-summary")).toHaveText(/^7 closes since /);
+  await expect(page.getByRole("radio", { name: "Closed tabs" })).toHaveAttribute("aria-checked", "true");
+  // Choosing a view isn't choosing a mode: nothing was saved but the welcome.
+  expect((await sent(page, "save_config")).map((a) => a.config.mode)).toEqual(["watch"]);
+  await expect(page.locator("#closes-path")).toContainText("closes.jsonl");
+  // Polls with nothing new don't fetch it again; the arrow keys go back to the log.
+  await page.waitForTimeout(2500);
+  expect(await sent(page, "get_closes")).toHaveLength(1);
+  await page.keyboard.press("ArrowLeft");
+  await expect(page.getByRole("radio", { name: "Log" })).toBeFocused();
+  await expect(page.locator("#events")).toBeVisible();
+  await expect(page.locator("#closes-summary")).toBeHidden();
+});
+
+test("no closes yet says so, and Chrome's are grouped by browser", async ({ page }) => {
+  await open(page, "?closes=none");
+  await tab(page, /Activity/).click();
+  await page.getByRole("radio", { name: "Closed tabs" }).click();
+  await expect(page.locator("#close-rows")).toHaveText("Nothing has been closed yet.");
+  await open(page, "?browsers=chrome");
+  await tab(page, /Activity/).click();
+  await page.getByRole("radio", { name: "Closed tabs" }).click();
+  await expect(page.locator("#close-rows tr")).toHaveCount(1);
+  await expect(page.locator("#close-rows tr")).toContainText("Site not known");
+  await expect(page.locator("#close-rows tr")).toContainText("Google Chrome");
+});
+
 test("an update check answers under its button", async ({ page }) => {
   await open(page);
   await tab(page, "About").click();
@@ -193,11 +288,26 @@ test("long lists scroll inside their box, not the window", async ({ page }) => {
 });
 
 for (const width of [720, 980]) {
+  test(`nothing runs off the side at ${width} px with the site tip showing`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 760 });
+    await open(page, "?sites=off");
+    const fits = () => page.evaluate(() => document.body.scrollWidth <= document.body.clientWidth + 1);
+    expect(await fits()).toBe(true);
+    await page.getByRole("button", { name: "Show me how" }).click();
+    expect(await fits()).toBe(true);
+    const { violations } = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
+    expect(violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(", ")}`)).toEqual([]);
+  });
+
   test(`nothing runs off the side at ${width} px with two Firefoxes`, async ({ page }) => {
     await page.setViewportSize({ width, height: 760 });
     await open(page, "?browsers=2");
-    for (const name of ["Processes", "Limits & settings", /Activity/, "About"]) {
-      await tab(page, name).click();
+    for (const name of ["Processes", "Limits & settings", /Activity/, "Closed tabs", "About"]) {
+      if (name === "Closed tabs") {
+        await tab(page, /Activity/).click();
+        await page.getByRole("radio", { name }).click();
+        await expect(page.locator("#close-rows tr")).toHaveCount(4);
+      } else await tab(page, name).click();
       const wide = await page.evaluate(() =>
         [...document.querySelectorAll("body, .scroll-box, .panel:not([hidden]) *:not(.visually-hidden)")]
           .filter((e) => e.offsetParent && e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).overflowX !== "visible")
@@ -212,8 +322,9 @@ for (const scheme of ["dark", "light"]) {
   test(`no accessibility problems on any tab (${scheme})`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: scheme });
     await open(page, "?browsers=2");
-    for (const name of ["Processes", "Limits & settings", /Activity/, "About"]) {
-      await tab(page, name).click();
+    for (const name of ["Processes", "Limits & settings", /Activity/, "Closed tabs", "About"]) {
+      if (name === "Closed tabs") await page.getByRole("radio", { name }).click();
+      else await tab(page, name).click();
       const { violations } = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
       expect(violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(", ")}`), `${name}`).toEqual([]);
     }
