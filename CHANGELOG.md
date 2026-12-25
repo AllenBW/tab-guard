@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+- The libraries Tab Guard is built on are up to date, including Tauri, which draws the window and
+  the menu-bar icon and installs updates. Nothing changes in how Tab Guard works, and your settings
+  and records stay as they are.
+
 ## 1.1.0
 
 - Tab Guard can now say which sites keep getting closed. Firefox and the browsers built on it can
