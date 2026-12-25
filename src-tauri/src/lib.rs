@@ -118,8 +118,10 @@ fn tray_state(cfg: &Config, snap: &Snapshot) -> TrayState {
 /// clear gap on each side so it reads at menu-bar size.
 fn slashed(base: &Image<'_>) -> Image<'static> {
     let (w, h) = (base.width() as f64, base.height() as f64);
-    // From the top left to the bottom right, a little inside the edges.
-    let (x0, y0, x1, y1) = (0.18 * w, 0.12 * h, 0.82 * w, 0.88 * h);
+    // The shield sits in a square as wide as the icon, halfway down it.
+    let top = (h - w) / 2.0;
+    // From the top left to the bottom right, a little inside the square's edges.
+    let (x0, y0, x1, y1) = (0.18 * w, top + 0.12 * w, 0.82 * w, top + 0.88 * w);
     let (dx, dy) = (x1 - x0, y1 - y0);
     let len = (dx * dx + dy * dy).sqrt();
     let (line, gap) = (0.045 * w, 0.09 * w);
@@ -931,6 +933,21 @@ mod tests {
         assert_eq!(alpha(22, 22), 255, "the slash itself");
         assert_eq!(alpha(24, 20), 0, "the gap beside it");
         assert_eq!(alpha(40, 4), 255, "the shield away from the slash");
+    }
+
+    #[test]
+    fn the_menu_bar_icon_leaves_room_above_and_below() {
+        // Tauri draws the icon 22pt tall whatever its size in pixels, so the
+        // shield's own size is set by the clear rows around it.
+        let icon = Image::from_bytes(include_bytes!("../icons/tray.png")).unwrap();
+        assert_eq!((icon.width(), icon.height()), (36, 44));
+        for i in [icon.clone(), slashed(&icon)] {
+            let drawn = |y: usize| i.rgba()[y * 36 * 4..(y + 1) * 36 * 4].as_chunks::<4>().0.iter().any(|px| px[3] > 0);
+            let rows: Vec<usize> = (0..44).filter(|y| drawn(*y)).collect();
+            let (first, last) = (rows[0], rows[rows.len() - 1]);
+            assert!(first >= 4 && last < 40, "drawn from row {first} to {last}");
+            assert!(last - first >= 28, "drawn from row {first} to {last}");
+        }
     }
 
     #[test]

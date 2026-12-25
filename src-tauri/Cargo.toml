@@ -1,6 +1,6 @@
 [package]
 name = "tab-guard"
-version = "1.1.1"
+version = "1.1.2"
 description = "Menu-bar watchdog that stops runaway browser tabs from eating the Mac's memory"
 edition = "2021"
 publish = false

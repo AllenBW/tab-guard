@@ -1,6 +1,6 @@
 // Draws Tab Guard's icons as PNGs with no dependencies:
 //   src-tauri/icons/source.png  1024px app icon (feed to `tauri icon`)
-//   src-tauri/icons/tray.png    44px menu-bar template icon (black + alpha)
+//   src-tauri/icons/tray.png    36x44px menu-bar template icon (black + alpha)
 // The mark is a shield with a browser tab cut out of it.
 import { writeFileSync } from "node:fs";
 import { deflateSync } from "node:zlib";
@@ -85,23 +85,24 @@ function markCoverage(x, y, scale) {
   return inPoly(mx, my, shieldPoly) && !inTab(mx, my - 0.02);
 }
 
-function render(size, shade) {
-  const buf = Buffer.alloc(size * size * 4);
+// -1..1 spans the width; a taller image has more room above and below.
+function render(width, height, shade) {
+  const buf = Buffer.alloc(width * height * 4);
   const ss = 4;
-  for (let py = 0; py < size; py++) {
-    for (let px = 0; px < size; px++) {
+  for (let py = 0; py < height; py++) {
+    for (let px = 0; px < width; px++) {
       let acc = [0, 0, 0, 0];
       for (let sy = 0; sy < ss; sy++) {
         for (let sx = 0; sx < ss; sx++) {
-          const x = ((px + (sx + 0.5) / ss) / size) * 2 - 1;
-          const y = ((py + (sy + 0.5) / ss) / size) * 2 - 1;
+          const x = ((px + (sx + 0.5) / ss) / width) * 2 - 1;
+          const y = ((py + (sy + 0.5) / ss) * 2 - height) / width;
           // Average in premultiplied space so edges don't fringe.
           const c = shade(x, y);
           for (let k = 0; k < 3; k++) acc[k] += c[k] * c[3];
           acc[3] += c[3];
         }
       }
-      const i = (py * size + px) * 4;
+      const i = (py * width + px) * 4;
       for (let k = 0; k < 3; k++) buf[i + k] = acc[3] > 0 ? Math.round(acc[k] / acc[3]) : 0;
       buf[i + 3] = Math.round(acc[3] / (ss * ss));
     }
@@ -112,7 +113,7 @@ function render(size, shade) {
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 
 // App icon: macOS-style rounded square, deep teal gradient, white mark.
-const appIcon = render(1024, (x, y) => {
+const appIcon = render(1024, 1024, (x, y) => {
   // Apple's grid: content square is ~80% of the canvas.
   if (!inRoundRect(x, y, -0.8, -0.8, 0.8, 0.8, 0.36)) return [0, 0, 0, 0];
   const bg = mix([20, 128, 120], [10, 60, 70], (y + 0.8) / 1.6);
@@ -121,7 +122,8 @@ const appIcon = render(1024, (x, y) => {
 });
 writeFileSync("src-tauri/icons/source.png", png(1024, 1024, appIcon));
 
-// Menu-bar template icon: black mark on transparent, a little padding.
-const tray = render(44, (x, y) => (markCoverage(x, y, 0.98) ? [0, 0, 0, 255] : [0, 0, 0, 0]));
-writeFileSync("src-tauri/icons/tray.png", png(44, 44, tray));
+// Menu-bar template icon: black mark on transparent. Tauri draws it 22pt tall, the
+// menu bar's full height, so at 2x the mark's 36px (18pt) square has 4px clear above and below.
+const tray = render(36, 44, (x, y) => (markCoverage(x, y, 0.98) ? [0, 0, 0, 255] : [0, 0, 0, 0]));
+writeFileSync("src-tauri/icons/tray.png", png(36, 44, tray));
 console.log("wrote src-tauri/icons/source.png and src-tauri/icons/tray.png");

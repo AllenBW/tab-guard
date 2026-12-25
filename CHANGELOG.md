@@ -1,10 +1,12 @@
 # Changelog
 
-## 1.1.1
+## 1.1.2
 
 - The libraries Tab Guard is built on are up to date, including Tauri, which draws the window and
   the menu-bar icon and installs updates. Nothing changes in how Tab Guard works, and your settings
   and records stay as they are.
+- There is no 1.1.1: it was built but never published, because the new Tauri drew the menu-bar
+  shield too big. It's back to its usual size here.
 
 ## 1.1.0
 
