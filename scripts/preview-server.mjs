@@ -77,13 +77,15 @@ const mock = `
   const siteCloses = {};
   for (const c of closes) if (c.site && c.at >= weekAgo) siteCloses[c.site] = (siteCloses[c.site] ?? 0) + 1;
   let autostart = true;
+  // ?update=ready is an update installed and waiting for the window to close.
+  const updateReady = new URLSearchParams(location.search).get("update") === "ready" ? "1.0.1" : null;
   // Like the app, the latest update check's result is kept and shown on every refresh.
   let updateStatus = "Tab Guard 1.0.0 is the latest version (checked 09:15)";
   const handlers = {
     get_view: () => ({ config, events, version: "1.0.0",
       limit_targets: (several ? [first, second] : [first])
         .map(({ key, name }) => ({ key, name, running: true, own: key in config.browser_limits })),
-      update_status: updateStatus, spared: [48984], log_path: "~/Library/Logs/Tab Guard.log",
+      update_status: updateStatus, update_ready: updateReady, spared: [48984], log_path: "~/Library/Logs/Tab Guard.log",
       site_closes: siteCloses, closes_rev: 1, closes_path: "~/Library/Application Support/local.tabguard/closes.jsonl",
       snapshot: mode === "driven"
         ? { browser_running: false, left_alone: 1, total_mb: 0, tab_count: 0, flagged: 0, over: 0, rows: [], browsers: [], cooldown_secs: 0, total_hold: null, checked_at: now() }

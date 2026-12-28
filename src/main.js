@@ -124,6 +124,10 @@ function render() {
   banner.className = config.enabled ? "banner" : "banner paused";
   banner.textContent = text ?? "";
 
+  $("#update-ready").hidden = !view.update_ready;
+  $("#update-ready").textContent = view.update_ready
+    ? `Tab Guard ${view.update_ready} is installed. It starts when you close this window, or by itself once you're not using it.` : "";
+
   const welcome = $("#welcome");
   if (!config.welcomed && !welcome.open) welcome.showModal();
   if (config.welcomed && welcome.open) welcome.close();

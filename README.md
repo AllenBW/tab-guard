@@ -149,7 +149,9 @@ log in**. To remove it: quit it from the menu bar, then delete Tab Guard from Ap
 
 Tab Guard sends nothing about you or your browsing: no analytics, no accounts, no telemetry.
 The only thing it fetches is its own update from GitHub, every 6 hours, and you can turn that off
-in **Limits & settings → General**. [PRIVACY.md](PRIVACY.md) has the details.
+in **Limits & settings → General**. It restarts into a new version by itself, waiting while you're
+using its window: until you close it, it has been out of sight for five minutes, or the Mac has had no
+keyboard, mouse or trackpad input for ten. [PRIVACY.md](PRIVACY.md) has the details.
 
 ## Build from source
 

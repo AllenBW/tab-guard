@@ -59,6 +59,8 @@ test("the switch pauses Tab Guard until it's turned back on", async ({ page }) =
 });
 
 test("a timed pause from the menu bar says when it ends", async ({ page }) => {
+  // At noon: a pause started after 11 at night ends "tomorrow".
+  await page.clock.setFixedTime(new Date(2026, 11, 28, 12));
   await open(page, "?paused=hour");
   await expect(page.locator("#banner")).toContainText(/^Tab Guard is paused until \d{1,2}:\d\d(\s?[AP]M)?, then turns itself back on/);
   await page.locator("label.switch").click();
@@ -268,6 +270,31 @@ test("no closes yet says so, and Chrome's are grouped by browser", async ({ page
   await expect(page.locator("#close-rows tr")).toHaveCount(1);
   await expect(page.locator("#close-rows tr")).toContainText("Site not known");
   await expect(page.locator("#close-rows tr")).toContainText("Google Chrome");
+});
+
+test("an installed update waiting for the window says so on every tab", async ({ page }) => {
+  await open(page, "?update=ready");
+  const notice = page.getByText("Tab Guard 1.0.1 is installed. It starts when you close this window, or by itself once you're not using it.");
+  await expect(notice).toBeVisible();
+  await tab(page, "About").click();
+  await expect(notice).toBeVisible();
+  await open(page);
+  await expect(notice).toHaveCount(0);
+});
+
+test("a window out of sight stops asking for the view, so an update doesn't wait for it", async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  const asked = async () => (await sent(page, "get_view")).length;
+  const show = (state) =>
+    page.evaluate((s) => Object.defineProperty(document, "visibilityState", { value: s, configurable: true }), state);
+  await show("hidden");
+  const before = await asked();
+  await page.clock.runFor(60_000);
+  expect(await asked()).toBe(before);
+  await show("visible");
+  await page.clock.runFor(60_000);
+  expect(await asked()).toBeGreaterThanOrEqual(before + 29);
 });
 
 test("an update check answers under its button", async ({ page }) => {
