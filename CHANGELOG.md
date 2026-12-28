@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.4
 
 - An update no longer waits forever for a forgotten window. Tab Guard installs an update by itself but
   doesn't restart into it while its window is open, so the window doesn't vanish while you're using it.
