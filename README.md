@@ -36,6 +36,13 @@ shared with Mail and other apps, so Tab Guard can't tell which are Safari's tabs
 the same engines that aren't browsers (Thunderbird, or Electron apps like Slack and VS Code) are
 left alone.
 
+**Browsers a test tool is driving are left alone**, and don't appear in the window at all: Tab
+Guard never closes their pages and doesn't count their memory. That covers Google Chrome for
+Testing and chrome-headless-shell (what Playwright and Puppeteer download), and any supported
+browser started with `--remote-debugging-pipe`, `--remote-debugging-port`, `--enable-automation`,
+`--headless` or `-marionette`, which is how Playwright, Puppeteer, Selenium and the like start one.
+A page that dies in the middle of a test run would only look like a flaky test.
+
 ## Limitations: read before turning on closing
 
 - **Closing a tab is abrupt.** There's no warning in the browser: the tab just shows as crashed.

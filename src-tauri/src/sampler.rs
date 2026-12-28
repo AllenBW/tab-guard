@@ -39,6 +39,8 @@ pub enum Family {
 /// covers "Firefox Nightly"; "Google Chrome" covers "Google Chrome Beta".
 /// Apps built on the same engines that aren't browsers (Thunderbird, or
 /// Electron apps like Slack) aren't listed, so they're left alone.
+/// Browsers a test tool drives are left alone too: see `AUTOMATION_APPS`
+/// and `automation_flag`.
 const BROWSERS: [(&str, Family); 14] = [
     ("Firefox", Family::Gecko),
     ("Zen", Family::Gecko),
@@ -55,6 +57,39 @@ const BROWSERS: [(&str, Family); 14] = [
     ("Opera", Family::Chromium),
     ("Chromium", Family::Chromium),
 ];
+
+/// Apps that are only ever driven by a test tool, though their names start
+/// like a supported browser's. Playwright and Puppeteer download "Google
+/// Chrome for Testing"; a page in it belongs to a test run, and closing it
+/// fails the run with a crashed page and no reason given. (Their other
+/// download, chrome-headless-shell, is a bare executable outside any app, so
+/// it was never taken for a browser.)
+const AUTOMATION_APPS: [&str; 1] = ["Google Chrome for Testing"];
+
+/// What a browser is started with when a test tool or a script drives it,
+/// without the leading dashes: Chrome's remote debugging (Playwright,
+/// Puppeteer, Selenium), its automation switch, either family's headless
+/// mode, and Firefox's Marionette (Selenium, geckodriver).
+const AUTOMATION_FLAGS: [&str; 5] =
+    ["remote-debugging-pipe", "remote-debugging-port", "enable-automation", "headless", "marionette"];
+
+/// Whether a browser process's arguments say a tool is driving it. Both
+/// families take one dash or two, and some flags take a value
+/// ("--remote-debugging-port=9222", "--headless=new").
+pub fn automation_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| {
+        let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) else { return false };
+        let name = flag.split_once('=').map_or(flag, |(name, _)| name);
+        AUTOMATION_FLAGS.contains(&name)
+    })
+}
+
+/// Whether a test tool is driving a browser process: it was started with an
+/// automation flag, or the browser process that started it was
+/// (`parent_args`; None when its parent isn't a browser's process).
+pub fn driven(args: &[String], parent_args: Option<&[String]>) -> bool {
+    automation_flag(args) || parent_args.is_some_and(automation_flag)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Proc {
@@ -132,6 +167,9 @@ enum Known {
         content: bool,
         named: bool,
         site: Option<String>,
+        /// A test tool is driving it (see `automation_flag`): it's measured
+        /// like any other, then left out by `group`.
+        automated: bool,
     },
 }
 
@@ -145,6 +183,9 @@ pub struct Member<'a> {
     pub family: Family,
     pub app: &'a str,
     pub profile: Option<&'a str>,
+    /// It, or the browser process that started it, was started with an
+    /// automation flag.
+    pub automated: bool,
 }
 
 pub struct Sampler {
@@ -265,16 +306,29 @@ impl Sampler {
         let members: Vec<Member> = members
             .iter()
             .filter_map(|&(pid, kind, parent, start)| match self.known.get(&pid)? {
-                Known::Browser { family, app, profile, .. } => {
-                    Some(Member { pid, kind, parent, start, family: *family, app, profile: profile.as_deref() })
-                }
+                Known::Browser { family, app, profile, automated, .. } => Some(Member {
+                    pid,
+                    kind,
+                    parent,
+                    start,
+                    family: *family,
+                    app,
+                    profile: profile.as_deref(),
+                    automated: *automated,
+                }),
                 Known::NotBrowser => None,
             })
             .collect();
         let (of, browsers) = group(&members);
-        for p in &mut procs {
-            p.browser = of.get(&p.pid).copied().unwrap_or(p.pid);
-        }
+        // A browser a test tool is driving isn't in `of`: its processes are
+        // dropped here, so nothing downstream can flag or close them.
+        procs.retain_mut(|p| match of.get(&p.pid) {
+            Some(browser) => {
+                p.browser = *browser;
+                true
+            }
+            None => false,
+        });
         procs.sort_by(|a, b| b.mem_mb.cmp(&a.mem_mb).then(a.pid.cmp(&b.pid)));
         (procs, browsers)
     }
@@ -406,7 +460,13 @@ fn identify(pid: u32, main_exe: &mut HashMap<String, String>) -> Known {
     // Chromium browsers run every profile in one process; Firefox runs one per profile.
     let profile = if kind == Kind::Main && family == Family::Gecko { profile_name(&args) } else { None };
     let content = family == Family::Gecko && kind == Kind::Tab;
-    Known::Browser { kind, start, parent: parent_pid(pid), family, app: app.to_string(), profile, content, named: !content, site: None }
+    let parent = parent_pid(pid);
+    // A helper doesn't always repeat the flag its browser was started with,
+    // so the browser process that started it is asked as well.
+    let started_by_a_browser = kind != Kind::Main && browser_path([pid_path(parent), exec_path(parent)]).is_some();
+    let parent_args = if started_by_a_browser { proc_args(parent) } else { None };
+    let automated = driven(&args, parent_args.as_deref());
+    Known::Browser { kind, start, parent, family, app: app.to_string(), profile, content, named: !content, site: None, automated }
 }
 
 /// The first of a process's paths that's inside a supported browser: where
@@ -436,6 +496,9 @@ pub fn app_bundle(path: &str) -> Option<&str> {
 pub fn browser_app(path: &str) -> Option<(Family, &str)> {
     let app = app_bundle(path)?;
     let name = app.rsplit('/').next()?.trim_end_matches(".app");
+    if AUTOMATION_APPS.iter().any(|a| name.starts_with(a)) {
+        return None;
+    }
     let (_, family) = BROWSERS.iter().find(|(start, _)| name == *start || name.starts_with(&format!("{start} ")))?;
     Some((*family, app))
 }
@@ -485,6 +548,11 @@ pub fn profile_name(args: &[String]) -> Option<String> {
 /// read, or has just quit and its helpers haven't yet) is still one browser,
 /// not one per helper: its id is the oldest helper's parent, which is the
 /// browser process itself while that's alive, so its limits carry on.
+///
+/// A browser a test tool is driving is left out, with every process it
+/// started: one whose main process was started with an automation flag, or,
+/// with no main in sight, one any of whose helpers was (each helper carries
+/// its parent's answer, see `identify`). Its pids aren't in the map.
 /// Returns pid -> browser id, and the browsers, oldest first.
 pub fn group(members: &[Member]) -> (HashMap<u32, u32>, Vec<Browser>) {
     let mut mains: Vec<&Member> = members.iter().filter(|m| m.kind == Kind::Main).collect();
@@ -522,10 +590,20 @@ pub fn group(members: &[Member]) -> (HashMap<u32, u32>, Vec<Browser>) {
         of.insert(m.pid, id);
     }
 
+    // The automated ones go, before the rest are named and numbered.
+    let driven: HashSet<u32> = mains
+        .iter()
+        .filter(|m| m.automated)
+        .map(|m| m.pid)
+        .chain(unowned.iter().filter(|m| m.automated).filter_map(|m| of.get(&m.pid).copied()))
+        .collect();
+    of.retain(|pid, owner| !driven.contains(owner) && !members.iter().any(|m| m.pid == *pid && m.automated));
+
     let mut browsers: Vec<Browser> = mains
         .iter()
         .map(|m| (*m, m.pid))
         .chain(heads.iter().copied())
+        .filter(|(_, id)| !driven.contains(id))
         .map(|(m, id)| {
             let key = browser_key(m.app, m.profile);
             Browser { id, name: key_name(&key), family: m.family, app: m.app.to_string(), key }
@@ -751,6 +829,9 @@ mod tests {
         for app in ["Google Chrome", "Google Chrome Beta", "Microsoft Edge", "Brave Browser", "Arc", "Vivaldi", "Opera", "Opera GX", "Chromium"] {
             assert_eq!(family(&format!("/Applications/{app}.app/Contents/MacOS/x")), Some(Chromium), "{app}");
         }
+        // Chrome for Testing is what Playwright and Puppeteer drive: never the user's own browser.
+        let testing = "/Users/a/Library/Caches/ms-playwright/chromium-1260/chrome-mac-arm64/Google Chrome for Testing.app";
+        assert_eq!(family(&format!("{testing}/Contents/MacOS/Google Chrome for Testing")), None);
         // Not browsers, or not ones Tab Guard supports.
         for app in ["Safari", "Thunderbird", "Slack", "Visual Studio Code", "Arcade", "Zenly", "Operator"] {
             assert_eq!(family(&format!("/Applications/{app}.app/Contents/MacOS/x")), None, "{app}");
@@ -793,7 +874,7 @@ mod tests {
 
     fn member<'a>(pid: u32, kind: Kind, parent: u32, app: &'a str) -> Member<'a> {
         let family = if app.contains("Chrome") { Family::Chromium } else { Family::Gecko };
-        Member { pid, kind, parent, start: pid as u64, family, app, profile: None }
+        Member { pid, kind, parent, start: pid as u64, family, app, profile: None, automated: false }
     }
 
     #[test]
@@ -1003,6 +1084,193 @@ mod tests {
         assert_eq!(browsers[1].name, "Google Chrome");
         assert_eq!(browsers[1].family, Family::Chromium);
         assert_eq!(browsers[0].family, Family::Gecko);
+    }
+
+    // ------------------------------------------------------------ automation
+
+    /// One line of a recorded process list: pid, parent pid, the path of the
+    /// executable, and the arguments after it.
+    type Recorded<'a> = (u32, u32, &'a str, &'a [&'a str]);
+
+    /// What the sampler makes of a recorded process list, by the same steps
+    /// as `identify` and `sample`: the browsers it lists, and the processes
+    /// it keeps as (pid, kind, browser id).
+    fn sampled(list: &[Recorded]) -> (Vec<Browser>, Vec<(u32, Kind, u32)>) {
+        let argv = |path: &str, rest: &[&str]| -> Vec<String> {
+            std::iter::once(path).chain(rest.iter().copied()).map(str::to_string).collect()
+        };
+        let mut members = Vec::new();
+        for &(pid, parent, path, rest) in list {
+            let Some((family, app)) = browser_app(path) else { continue };
+            let args = argv(path, rest);
+            let exe = main_executable(app, family);
+            let kind = classify(family, path, &args, is_main_process(family, app, &exe, path, &args));
+            // The parent's arguments count only when the parent is a browser's process too.
+            let parent_args = list
+                .iter()
+                .find(|l| l.0 == parent && kind != Kind::Main && browser_app(l.2).is_some())
+                .map(|l| argv(l.2, l.3));
+            let automated = driven(&args, parent_args.as_deref());
+            members.push(Member { pid, kind, parent, start: pid as u64, family, app, profile: None, automated });
+        }
+        let (of, browsers) = group(&members);
+        let mut kept: Vec<(u32, Kind, u32)> =
+            members.iter().filter_map(|m| of.get(&m.pid).map(|b| (m.pid, m.kind, *b))).collect();
+        kept.sort_by_key(|k| k.0);
+        (browsers, kept)
+    }
+
+    const TESTING: &str = "/Users/a/Library/Caches/ms-playwright/chromium-1260/chrome-mac-arm64/Google Chrome for Testing.app";
+    const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    const FIREFOX: &str = "/Applications/Firefox.app/Contents/MacOS/firefox";
+    const FIREFOX_TAB: &str = "/Applications/Firefox.app/Contents/MacOS/plugin-container.app/Contents/MacOS/plugin-container";
+
+    #[test]
+    fn chrome_for_testing_is_left_out() {
+        // As Playwright started it on 2026-12-27 (most switches left out; the
+        // paths are as recorded but for the user's name). Before this, its
+        // renderer was listed as a Google Chrome for Testing tab and closed
+        // at 2 GB, seconds into a test run.
+        let main = format!("{TESTING}/Contents/MacOS/Google Chrome for Testing");
+        let helpers = format!("{TESTING}/Contents/Frameworks/Google Chrome for Testing Framework.framework/Versions/161.0.8219.4/Helpers");
+        let renderer = format!("{helpers}/Google Chrome for Testing Helper (Renderer).app/Contents/MacOS/Google Chrome for Testing Helper (Renderer)");
+        let gpu = format!("{helpers}/Google Chrome for Testing Helper (GPU).app/Contents/MacOS/Google Chrome for Testing Helper (GPU)");
+        let list: [Recorded; 5] = [
+            (64557, 64554, &main, &["--disable-field-trial-config", "--disable-background-networking", "--no-first-run", "--user-data-dir=/tmp/profile", "--remote-debugging-pipe", "about:blank"]),
+            (64565, 64557, &gpu, &["--type=gpu-process", "--no-sandbox", "--disable-breakpad", "--headless", "--use-angle=swiftshader"]),
+            (64569, 64557, &renderer, &["--type=renderer", "--noerrdialogs", "--user-data-dir=/tmp/profile", "--no-sandbox", "--remote-debugging-pipe", "--lang=en-US", "--renderer-client-id=6"]),
+            // The user's own Firefox beside it is untouched.
+            (57300, 1, FIREFOX, &[]),
+            (70656, 57300, FIREFOX_TAB, &["-isForBrowser", "-prefsHandle", "0:1", "tab"]),
+        ];
+        let (browsers, kept) = sampled(&list);
+        assert_eq!(browsers.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Firefox"]);
+        assert_eq!(kept, [(57300, Kind::Main, 57300), (70656, Kind::Tab, 57300)]);
+        // By its name alone, whatever it was started with.
+        assert_eq!(sampled(&[(1, 1, &main, &[]), (2, 1, &renderer, &["--type=renderer"])]), (vec![], vec![]));
+        assert_eq!(family(&format!("{TESTING}/Contents/MacOS/Google Chrome for Testing")), None);
+    }
+
+    #[test]
+    fn the_headless_shell_was_never_a_browser() {
+        // Playwright's other download is a bare executable, not an app.
+        let shell = "/Users/a/Library/Caches/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell-mac-arm64/chrome-headless-shell";
+        assert_eq!(family(shell), None);
+        assert_eq!(browser_path([Some(shell.into()), Some(shell.into())]), None);
+        let list: [Recorded; 2] =
+            [(10, 1, shell, &["--headless", "--remote-debugging-pipe"]), (11, 10, shell, &["--type=renderer", "--headless"])];
+        assert_eq!(sampled(&list), (vec![], vec![]));
+        // Nor is Playwright's own build of Firefox, which is called Nightly.
+        assert_eq!(family("/Users/a/Library/Caches/ms-playwright/firefox-1509/firefox/Nightly.app/Contents/MacOS/firefox"), None);
+    }
+
+    #[test]
+    fn knows_each_automation_flag() {
+        let on = |a: &[&str]| automation_flag(&args(a));
+        for flag in [
+            "--remote-debugging-pipe",
+            "--remote-debugging-port=9222",
+            "--remote-debugging-port",
+            "--enable-automation",
+            "--headless",
+            "--headless=new",
+            "-headless",
+            "-marionette",
+            "--marionette",
+            "-remote-debugging-port",
+        ] {
+            assert!(on(&["browser", "--no-first-run", flag, "about:blank"]), "{flag}");
+        }
+        // An ordinary launch, and flags that only look alike.
+        assert!(!on(&["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]));
+        assert!(!on(&["firefox", "-P", "work", "-no-remote", "--new-window", "https://example.org"]));
+        assert!(!on(&["chrome", "--type=renderer", "--lang=en-US", "--enable-automation-extras", "--headless-ish", "--disable-headless"]));
+        // A value or an address that merely contains a flag's name isn't one.
+        assert!(!on(&["chrome", "--user-data-dir=/tmp/--headless", "https://example.org/?q=--enable-automation", "headless"]));
+        // The program's own name is never read as a flag.
+        assert!(!on(&["-marionette"]));
+        assert!(!on(&[]));
+    }
+
+    #[test]
+    fn a_browser_started_with_any_automation_flag_is_left_out_with_its_tabs() {
+        // The user's Google Chrome app, started by a test tool: on 2026-12-27
+        // two such copies ran here, listed as "Google Chrome" and "Google Chrome (2)".
+        let renderer = &["--type=renderer", "--lang=en-US", "--renderer-client-id=7"];
+        for flag in ["--remote-debugging-pipe", "--remote-debugging-port=9222", "--enable-automation", "--headless=new"] {
+            let driven_args = ["--disable-background-networking", "--no-first-run", flag, "--user-data-dir=/tmp/profile"];
+            let list: [Recorded; 6] = [
+                // The user's own Chrome, started first, and one of its tabs.
+                (100, 1, CHROME, &[]),
+                (101, 100, CHROME_RENDERER, renderer),
+                // The driven copy. Its helpers don't repeat the flag.
+                (200, 150, CHROME, &driven_args),
+                (201, 200, CHROME_RENDERER, renderer),
+                (202, 200, CHROME_RENDERER, &["--type=gpu-process"]),
+                (203, 200, CHROME_RENDERER, &["--type=renderer", "--extension-process"]),
+            ];
+            let (browsers, kept) = sampled(&list);
+            assert_eq!(browsers.iter().map(|b| (b.id, b.name.as_str())).collect::<Vec<_>>(), [(100, "Google Chrome")], "{flag}");
+            assert_eq!(kept, [(100, Kind::Main, 100), (101, Kind::Tab, 100)], "{flag}");
+            // Alone, nothing is listed at all.
+            assert_eq!(sampled(&list[2..]), (vec![], vec![]), "{flag}");
+        }
+        // Firefox under Selenium or geckodriver.
+        for flag in ["-marionette", "--marionette", "-headless", "--remote-debugging-port=0"] {
+            let driven_args = [flag, "-foreground", "-no-remote", "-profile", "/tmp/rust_mozprofile"];
+            let list: [Recorded; 4] = [
+                (57300, 1, FIREFOX, &[]),
+                (70656, 57300, FIREFOX_TAB, &["-isForBrowser", "-prefsHandle", "0:1", "tab"]),
+                (300, 299, FIREFOX, &driven_args),
+                (301, 300, FIREFOX_TAB, &["-isForBrowser", "-prefsHandle", "0:2", "tab"]),
+            ];
+            let (browsers, kept) = sampled(&list);
+            assert_eq!(browsers.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Firefox"], "{flag}");
+            assert_eq!(kept, [(57300, Kind::Main, 57300), (70656, Kind::Tab, 57300)], "{flag}");
+        }
+    }
+
+    #[test]
+    fn the_users_own_browsers_are_still_guarded() {
+        // No automation flag anywhere: everything is kept, as before.
+        let list: [Recorded; 5] = [
+            (100, 1, CHROME, &["--restart"]),
+            (101, 100, CHROME_RENDERER, &["--type=renderer", "--lang=en-US"]),
+            (57300, 1, FIREFOX, &["-P", "work"]),
+            (70656, 57300, FIREFOX_TAB, &["-isForBrowser", "-prefsHandle", "0:1", "tab"]),
+            (70657, 57300, FIREFOX_TAB, &["-isForBrowser", "-prefsHandle", "0:2", "tab"]),
+        ];
+        let (browsers, kept) = sampled(&list);
+        assert_eq!(browsers.len(), 2);
+        assert_eq!(kept.iter().filter(|k| k.1 == Kind::Tab).count(), 3);
+        assert_eq!(kept.len(), 5);
+    }
+
+    #[test]
+    fn driven_helpers_whose_browser_cant_be_seen_are_left_out_together() {
+        let chrome = "/Applications/Google Chrome.app";
+        let auto = |pid, kind, parent| Member { automated: true, ..member(pid, kind, parent, chrome) };
+        // The driven browser process (30) isn't among the members. One helper
+        // knows (it carries the flag, or read its parent's); the crash handler doesn't.
+        let members = [auto(31, Kind::Tab, 30), member(32, Kind::Gpu, 30, chrome), member(33, Kind::Other, 1, chrome)];
+        let (of, browsers) = group(&members);
+        assert!(of.is_empty() && browsers.is_empty(), "{of:?}");
+        // Beside the user's own Chrome, only the driven one goes, and the
+        // user's keeps its plain name.
+        let members = [
+            member(10, Kind::Main, 1, chrome),
+            member(11, Kind::Tab, 10, chrome),
+            Member { automated: true, ..member(20, Kind::Main, 1, chrome) },
+            member(21, Kind::Tab, 20, chrome),
+        ];
+        let (of, browsers) = group(&members);
+        assert_eq!(of.keys().copied().collect::<HashSet<_>>(), HashSet::from([10, 11]));
+        assert_eq!(browsers.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Google Chrome"]);
+        // A parent's flag reaches a helper that doesn't repeat it, and only from a parent.
+        assert!(driven(&args(&["helper", "--type=renderer"]), Some(&args(&["chrome", "--remote-debugging-pipe"]))));
+        assert!(driven(&args(&["helper", "--type=renderer", "--enable-automation"]), None));
+        assert!(!driven(&args(&["helper", "--type=renderer"]), Some(&args(&["chrome"]))));
+        assert!(!driven(&args(&["helper", "--type=renderer"]), None));
     }
 
     fn procargs(argc: i32, exec: &str, pad: usize, argv: &[&str], env: &[&str]) -> Vec<u8> {

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Browsers a test tool is driving are left alone. Tab Guard took Google Chrome for Testing (what
+  Playwright and Puppeteer download) for Chrome and closed its pages past the per-tab limit, seconds
+  into a test run, which looked like a flaky test. It, and any browser started with
+  `--remote-debugging-pipe`, `--remote-debugging-port`, `--enable-automation`, `--headless` or
+  `-marionette`, is no longer listed, counted or closed. A Chrome a test tool started no longer
+  shows beside your own as "Google Chrome (2)".
+
 ## 1.1.2
 
 - The libraries Tab Guard is built on are up to date, including Tauri, which draws the window and
