@@ -15,7 +15,9 @@ const mock = `
 (() => {
   const now = () => Math.floor(Date.now() / 1000);
   // ?browsers=2 shows Firefox and Nightly side by side, ?browsers=mixed
-  // Firefox and Chrome, and ?browsers=chrome Chrome alone.
+  // Firefox and Chrome, and ?browsers=chrome Chrome alone. ?browsers=driven
+  // is one browser running that was started with an automation flag: left
+  // alone, so nothing is listed.
   const mode = new URLSearchParams(location.search).get("browsers");
   const several = mode === "2" || mode === "mixed";
   const first = mode === "chrome"
@@ -83,7 +85,9 @@ const mock = `
         .map(({ key, name }) => ({ key, name, running: true, own: key in config.browser_limits })),
       update_status: updateStatus, spared: [48984], log_path: "~/Library/Logs/Tab Guard.log",
       site_closes: siteCloses, closes_rev: 1, closes_path: "~/Library/Application Support/local.tabguard/closes.jsonl",
-      snapshot: { browser_running: true, total_mb: 8944, tab_count: 24, flagged: 1, over: 1, rows, cooldown_secs: 0, checked_at: now(),
+      snapshot: mode === "driven"
+        ? { browser_running: false, left_alone: 1, total_mb: 0, tab_count: 0, flagged: 0, over: 0, rows: [], browsers: [], cooldown_secs: 0, total_hold: null, checked_at: now() }
+        : { browser_running: true, left_alone: 0, total_mb: 8944, tab_count: 24, flagged: 1, over: 1, rows, cooldown_secs: 0, checked_at: now(),
         browsers: several
           ? [{ ...first, total_mb: 7854, tab_count: 22, sites: sites(first) }, { ...second, total_mb: 1090, tab_count: 2, sites: sites(second) }]
           : [{ ...first, total_mb: 8944, tab_count: 24, sites: sites(first) }],

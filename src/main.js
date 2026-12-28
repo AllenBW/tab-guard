@@ -1,7 +1,7 @@
 import {
   mbOrGb, duration, growth, summaryParts, shortName, bannerText, settingsToConfig, limitsFor, esc,
   keptFilter, filterRows, filterChoices, rowBadges, tabLabel, limitChoice, limitChoices, headline, whichSite,
-  closeGroups, whyText, freedText, closesSummary, ago, topSite, repeatNote, siteTipBrowsers, geckoBrowsers,
+  closeGroups, whyText, freedText, closesSummary, ago, topSite, repeatNote, siteTipBrowsers, geckoBrowsers, noBrowser,
 } from "./format.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -97,8 +97,9 @@ function render() {
   if (!s.checked_at) {
     $("#headline").textContent = "Checking your browsers…";
   } else if (!s.browser_running) {
-    $("#headline").textContent = "No browser is running";
-    $("#subline").textContent = "Tab Guard starts watching as soon as a browser opens.";
+    const none = noBrowser(s);
+    $("#headline").textContent = none.headline;
+    $("#subline").textContent = none.subline;
   } else {
     $("#headline").textContent = headline(s);
     $("#subline").textContent = summaryParts(s);

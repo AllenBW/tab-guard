@@ -96,6 +96,16 @@ test("the process list can be filtered to one Firefox", async ({ page }) => {
   await expect(page.getByRole("radio", { name: "Nightly" })).toHaveAttribute("aria-checked", "true");
 });
 
+test("only a browser started with an automation flag: not 'No browser is running'", async ({ page }) => {
+  await page.goto("/?browsers=driven");
+  await expect(page.locator("#headline")).toHaveText("No browser to guard");
+  await expect(page.locator("#subline")).toContainText("The one browser running was started with an automation flag");
+  await expect(page.locator("#subline")).toContainText("leaves it alone");
+  await page.getByRole("button", { name: "Got it" }).click();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText("No browser processes.");
+});
+
 test("Chrome alone: named in the headline, with its process page", async ({ page }) => {
   await open(page, "?browsers=chrome");
   await expect(page.locator("#headline")).toHaveText("Google Chrome is using 8.7 GB · 24 tab processes");

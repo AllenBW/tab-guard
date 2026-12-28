@@ -53,6 +53,10 @@ pub const REPEAT_WINDOW_SECS: u64 = 7 * 24 * 3600;
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub browser_running: bool,
+    /// How many browsers are running that Tab Guard leaves alone because a
+    /// test tool is driving them (see `sampler::group`). They're in none of
+    /// the figures below.
+    pub left_alone: usize,
     /// Every browser together.
     pub total_mb: u64,
     pub tab_count: usize,
@@ -153,6 +157,9 @@ pub struct Guard {
     limits: HashMap<u32, TotalLimit>,
     /// The browsers seen in the latest check.
     browsers: Vec<Browser>,
+    /// How many more were running but left alone, for the snapshot. Set
+    /// before each `pass`.
+    pub left_alone: usize,
     closes: CloseLog,
     /// Closes whose records are waiting out `SETTLE`: (when, browser id, record).
     settling: Vec<(Instant, u32, CloseRecord)>,
@@ -222,6 +229,7 @@ impl Guard {
             last_close: None,
             limits: HashMap::new(),
             browsers: Vec::new(),
+            left_alone: 0,
             snapshot: Snapshot::default(),
         }
     }
@@ -566,6 +574,7 @@ impl Guard {
             .collect();
         self.snapshot = Snapshot {
             browser_running: !procs.is_empty(),
+            left_alone: self.left_alone,
             total_mb: eval.total_mb,
             tab_count: tabs.clone().count(),
             flagged: tabs.clone().filter(|r| r.status == Status::Warn).count(),
@@ -923,6 +932,20 @@ mod tests {
         assert!(!g.snapshot.browser_running);
         assert_eq!(g.snapshot.total_mb, 0);
         assert!(g.events().next().is_none());
+    }
+
+    #[test]
+    fn the_snapshot_says_how_many_browsers_are_left_alone() {
+        let mut g = guard(Mode::Close);
+        g.left_alone = 2;
+        run(&mut g, &[], Instant::now());
+        assert!(!g.snapshot.browser_running);
+        assert_eq!(g.snapshot.left_alone, 2);
+        assert_eq!(g.view().snapshot.left_alone, 2);
+        // The driven browsers quit, or the user's own starts: the count follows each check.
+        g.left_alone = 0;
+        run(&mut g, &[tab(1, 500)], Instant::now());
+        assert_eq!((g.snapshot.browser_running, g.snapshot.left_alone), (true, 0));
     }
 
     #[test]
