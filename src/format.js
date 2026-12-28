@@ -149,6 +149,20 @@ export function headline(s) {
   return `${who} using ${gb(s.total_mb)} · ${s.tab_count} tab process${s.tab_count === 1 ? "" : "es"}`;
 }
 
+/** The headline and the line under it when no browser is listed. A browser
+ *  started with an automation flag is left alone and not listed, and saying
+ *  no browser is running while one is open would be untrue. */
+export function noBrowser(s) {
+  const n = s.left_alone ?? 0;
+  if (!n) return { headline: "No browser is running", subline: "Tab Guard starts watching as soon as a browser opens." };
+  const which = n === 1 ? "The one browser running was" : `The ${n} browsers running were`;
+  const it = n === 1 ? "it" : "them";
+  return {
+    headline: "No browser to guard",
+    subline: `${which} started with an automation flag, as test tools and debuggers do, so Tab Guard leaves ${it} alone: not listed, not counted, never closed.`,
+  };
+}
+
 /** "Which site is which?": where each browser shows the site in each
  *  process. Firefox-family browsers have about:processes; Chrome-family
  *  ones have chrome://process-internals. Returns the text before the

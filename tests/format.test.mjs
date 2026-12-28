@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   gb, mbOrGb, duration, growth, summaryParts, shortName, bannerText, settingsToConfig, limitsFor, esc,
   keptFilter, filterRows, filterChoices, rowBadges, tabLabel, limitChoice, limitChoices, headline, whichSite,
-  pauseEnd, median, ago, closeGroups, whyText, freedText, closesSummary, topSite, repeatNote, siteTipBrowsers,
+  pauseEnd, median, ago, closeGroups, whyText, freedText, closesSummary, topSite, repeatNote, siteTipBrowsers, noBrowser,
 } from "../src/format.js";
 
 const config = {
@@ -327,4 +327,13 @@ test("the line above the closes", () => {
   assert.equal(closesSummary(records, 707), `The newest 2 closes since ${since} (707 on record)`);
   assert.match(closesSummary(records.slice(0, 1), 1), /^1 close since /);
   assert.equal(closesSummary([], 0), "");
+});
+
+test("no browser listed: none running, or only ones left alone", () => {
+  assert.deepEqual(noBrowser({}), { headline: "No browser is running", subline: "Tab Guard starts watching as soon as a browser opens." });
+  assert.equal(noBrowser({ left_alone: 0 }).headline, "No browser is running");
+  const one = noBrowser({ left_alone: 1 });
+  assert.equal(one.headline, "No browser to guard");
+  assert.equal(one.subline, "The one browser running was started with an automation flag, as test tools and debuggers do, so Tab Guard leaves it alone: not listed, not counted, never closed.");
+  assert.match(noBrowser({ left_alone: 2 }).subline, /^The 2 browsers running were started with an automation flag.* leaves them alone/);
 });

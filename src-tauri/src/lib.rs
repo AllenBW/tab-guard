@@ -190,11 +190,13 @@ fn tray_text(cfg: &Config, snap: &Snapshot, now_unix: u64) -> TrayText {
             Some(until) => (pause_countdown(until, now_unix), format!("Paused until {}", pause_end_text(until, now_unix))),
             None => ("Paused".to_string(), "Paused until you turn it back on".to_string()),
         };
-        let sizes = if snap.browser_running { sizes_line(snap) } else { "No browser is running".to_string() };
+        let sizes = if snap.browser_running { sizes_line(snap) } else { no_browser(snap).0.to_string() };
         return (Some(title), status, sizes);
     }
     if !snap.browser_running {
-        return (None, "No browser is running".into(), format!("Mode: {}", cfg.mode.label()));
+        let (status, why) = no_browser(snap);
+        let detail = why.unwrap_or_else(|| format!("Mode: {}", cfg.mode.label()));
+        return (None, status.into(), detail);
     }
     let detail = match (snap.over, snap.flagged) {
         // "Whole-browser limit paused until 08:31", without the why.
@@ -210,6 +212,17 @@ fn tray_text(cfg: &Config, snap: &Snapshot, now_unix: u64) -> TrayText {
     let mark = if snap.over > 0 { "⚠︎ " } else { "" };
     let title = format!("{mark}{:.1}G", snap.total_mb as f64 / 1024.0);
     (Some(title), detail, sizes_line(snap))
+}
+
+/// What the menu says when no browser is listed, and why if one is running
+/// all the same: a browser started with an automation flag is left alone
+/// (see `sampler::group`), and "No browser is running" would be untrue.
+fn no_browser(snap: &Snapshot) -> (&'static str, Option<String>) {
+    match snap.left_alone {
+        0 => ("No browser is running", None),
+        1 => ("No browser to guard", Some("1 browser left alone: started with an automation flag".into())),
+        n => ("No browser to guard", Some(format!("{n} browsers left alone: started with an automation flag"))),
+    }
 }
 
 fn sizes_line(snap: &Snapshot) -> String {
@@ -368,9 +381,10 @@ fn monitor(app: AppHandle, shared: Arc<Shared>, wake: Receiver<()>) {
     // What the menu bar shows: its text, and the shield's state.
     let mut last_tray: Option<(TrayText, TrayState)> = None;
     loop {
-        let (procs, browsers) = sampler.sample();
+        let (procs, browsers, left_alone) = sampler.sample();
         let (cfg, snap, closed) = {
             let mut g = shared.guard.lock().unwrap();
+            g.left_alone = left_alone;
             g.resume_if_due(unix_now());
             let closed = g.pass(&procs, &browsers, Instant::now(), &mut close_process);
             (g.config.clone(), g.snapshot.clone(), closed)
@@ -1037,6 +1051,27 @@ mod tests {
         let (title, status, _) = tray_text(&Config::default(), &none, NOW);
         assert_eq!(title, None);
         assert_eq!(status, "No browser is running");
+    }
+
+    #[test]
+    fn the_menu_doesnt_say_no_browser_is_running_when_one_is_left_alone() {
+        let watch = Config::default();
+        let driven = |n| Snapshot { left_alone: n, ..Snapshot::default() };
+        let (title, status, detail) = tray_text(&watch, &driven(1), NOW);
+        assert_eq!(title, None);
+        assert_eq!(status, "No browser to guard");
+        assert_eq!(detail, "1 browser left alone: started with an automation flag");
+        assert_eq!(tray_text(&watch, &driven(3), NOW).2, "3 browsers left alone: started with an automation flag");
+        // Paused: the pause leads, and the second line still isn't untrue.
+        let paused = Config { enabled: false, ..Config::default() };
+        let (_, status, detail) = tray_text(&paused, &driven(1), NOW);
+        assert_eq!((status.as_str(), detail.as_str()), ("Paused until you turn it back on", "No browser to guard"));
+        assert_eq!(tray_text(&paused, &Snapshot::default(), NOW).2, "No browser is running");
+        // With none left alone, as before.
+        assert_eq!(tray_text(&watch, &Snapshot::default(), NOW).2, "Mode: Watch only");
+        // The user's own browser running beside a driven one: the menu is about theirs.
+        let both = Snapshot { left_alone: 1, ..snap(9216, 0, 0) };
+        assert_eq!(tray_text(&watch, &both, NOW).1, "Everything's within your limits");
     }
 
     #[test]

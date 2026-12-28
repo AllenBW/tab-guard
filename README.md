@@ -41,7 +41,9 @@ Guard never closes their pages and doesn't count their memory. That covers Googl
 Testing and chrome-headless-shell (what Playwright and Puppeteer download), and any supported
 browser started with `--remote-debugging-pipe`, `--remote-debugging-port`, `--enable-automation`,
 `--headless` or `-marionette`, which is how Playwright, Puppeteer, Selenium and the like start one.
-A page that dies in the middle of a test run would only look like a flaky test.
+A page that dies in the middle of a test run would only look like a flaky test. That goes for your
+everyday browser too if you start it with one of those flags, for a debugger say. When such a
+browser is the only one running, the window and the menu say **No browser to guard** and why.
 
 ## Limitations: read before turning on closing
 

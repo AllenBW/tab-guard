@@ -8,6 +8,8 @@
   `--remote-debugging-pipe`, `--remote-debugging-port`, `--enable-automation`, `--headless` or
   `-marionette`, is no longer listed, counted or closed. A Chrome a test tool started no longer
   shows beside your own as "Google Chrome (2)".
+- When the only browser running is one of those, the window and the menu say "No browser to
+  guard" and that it was started with an automation flag.
 
 ## 1.1.2
 

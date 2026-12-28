@@ -75,12 +75,14 @@ const AUTOMATION_FLAGS: [&str; 5] =
 
 /// Whether a browser process's arguments say a tool is driving it. Both
 /// families take one dash or two, and some flags take a value
-/// ("--remote-debugging-port=9222", "--headless=new").
+/// ("--remote-debugging-port=9222", "--headless=new"). Firefox reads its
+/// flags in any letter case ("-HEADLESS", "-Marionette"), so the case is
+/// ignored.
 pub fn automation_flag(args: &[String]) -> bool {
     args.iter().skip(1).any(|a| {
         let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) else { return false };
         let name = flag.split_once('=').map_or(flag, |(name, _)| name);
-        AUTOMATION_FLAGS.contains(&name)
+        AUTOMATION_FLAGS.iter().any(|known| name.eq_ignore_ascii_case(known))
     })
 }
 
@@ -151,7 +153,7 @@ pub fn key_name(key: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-enum Known {
+pub enum Known {
     NotBrowser,
     /// `start` tells a reused pid apart from the process we classified.
     /// `content` marks a Firefox content process, whose kind comes from
@@ -233,9 +235,10 @@ impl Sampler {
         (ticks as u128 * self.timebase.0 as u128 / self.timebase.1 as u128) as u64
     }
 
-    /// Browsers' processes, biggest first, and the browsers they belong to,
-    /// oldest first.
-    pub fn sample(&mut self) -> (Vec<Proc>, Vec<Browser>) {
+    /// Browsers' processes, biggest first, the browsers they belong to,
+    /// oldest first, and how many more browsers are running but left alone
+    /// because a test tool is driving them (see `group`).
+    pub fn sample(&mut self) -> (Vec<Proc>, Vec<Browser>, usize) {
         list_pids(&mut self.pid_buf);
         let now = Instant::now();
         let now_ticks = unsafe { mach_absolute_time() };
@@ -319,18 +322,10 @@ impl Sampler {
                 Known::NotBrowser => None,
             })
             .collect();
-        let (of, browsers) = group(&members);
-        // A browser a test tool is driving isn't in `of`: its processes are
-        // dropped here, so nothing downstream can flag or close them.
-        procs.retain_mut(|p| match of.get(&p.pid) {
-            Some(browser) => {
-                p.browser = *browser;
-                true
-            }
-            None => false,
-        });
+        let (of, browsers, left_alone) = group(&members);
+        keep_grouped(&mut procs, &of);
         procs.sort_by(|a, b| b.mem_mb.cmp(&a.mem_mb).then(a.pid.cmp(&b.pid)));
-        (procs, browsers)
+        (procs, browsers, left_alone)
     }
 
     /// Firefox starts every content process the same way, so its arguments
@@ -370,6 +365,21 @@ impl Sampler {
             }
         }
     }
+}
+
+/// Tie each process to its browser (`of`, from `group`) and drop the ones
+/// that have none. A browser a test tool is driving isn't in `of`, so this
+/// is where its processes leave: nothing after it can flag or close them.
+/// Keeping one would be worse than listing its browser, since a process
+/// without a listed browser is judged by the general limits.
+pub fn keep_grouped(procs: &mut Vec<Proc>, of: &HashMap<u32, u32>) {
+    procs.retain_mut(|p| match of.get(&p.pid) {
+        Some(browser) => {
+            p.browser = *browser;
+            true
+        }
+        None => false,
+    });
 }
 
 /// What a Firefox content process is, and the site it holds if it says,
@@ -448,24 +458,36 @@ pub fn parse_lsappinfo(text: &str) -> HashMap<u32, String> {
 }
 
 /// Look at a pid we haven't seen before. `main_exe` caches each app's main
-/// executable name.
+/// executable name. This only reads; `describe` decides.
 fn identify(pid: u32, main_exe: &mut HashMap<String, String>) -> Known {
     let Some(path) = browser_path([pid_path(pid), exec_path(pid)]) else { return Known::NotBrowser };
     let (family, app) = browser_app(&path).expect("chosen for being a browser's");
     let exe = main_exe.entry(app.to_string()).or_insert_with(|| main_executable(app, family));
     let args = proc_args(pid).unwrap_or_default();
-    let is_main = is_main_process(family, app, exe, &path, &args);
     let start = rusage(pid).map(|r| r.ri_proc_start_abstime).unwrap_or(0);
-    let kind = classify(family, &path, &args, is_main);
-    // Chromium browsers run every profile in one process; Firefox runs one per profile.
-    let profile = if kind == Kind::Main && family == Family::Gecko { profile_name(&args) } else { None };
-    let content = family == Family::Gecko && kind == Kind::Tab;
     let parent = parent_pid(pid);
-    // A helper doesn't always repeat the flag its browser was started with,
-    // so the browser process that started it is asked as well.
-    let started_by_a_browser = kind != Kind::Main && browser_path([pid_path(parent), exec_path(parent)]).is_some();
-    let parent_args = if started_by_a_browser { proc_args(parent) } else { None };
-    let automated = driven(&args, parent_args.as_deref());
+    // The arguments of the process that started it, when that's a browser's too.
+    let parent_args = browser_path([pid_path(parent), exec_path(parent)]).and_then(|_| proc_args(parent));
+    describe(&path, exe, &args, start, parent, parent_args.as_deref())
+}
+
+/// What a process is, from what was read about it: its `path` (inside a
+/// supported browser, or it isn't one), its app's main executable `exe`, its
+/// arguments, when it started, its parent, and its parent's arguments if the
+/// parent is a browser's process too.
+///
+/// A helper doesn't always repeat the automation flag its browser was
+/// started with, so the browser process that started it is asked as well.
+/// A browser's main process answers for itself: whatever started it (a
+/// browser handing a link to another, say) says nothing about who drives it.
+pub fn describe(path: &str, exe: &str, args: &[String], start: u64, parent: u32, parent_args: Option<&[String]>) -> Known {
+    let Some((family, app)) = browser_app(path) else { return Known::NotBrowser };
+    let is_main = is_main_process(family, app, exe, path, args);
+    let kind = classify(family, path, args, is_main);
+    // Chromium browsers run every profile in one process; Firefox runs one per profile.
+    let profile = if kind == Kind::Main && family == Family::Gecko { profile_name(args) } else { None };
+    let content = family == Family::Gecko && kind == Kind::Tab;
+    let automated = driven(args, parent_args.filter(|_| kind != Kind::Main));
     Known::Browser { kind, start, parent, family, app: app.to_string(), profile, content, named: !content, site: None, automated }
 }
 
@@ -552,9 +574,10 @@ pub fn profile_name(args: &[String]) -> Option<String> {
 /// A browser a test tool is driving is left out, with every process it
 /// started: one whose main process was started with an automation flag, or,
 /// with no main in sight, one any of whose helpers was (each helper carries
-/// its parent's answer, see `identify`). Its pids aren't in the map.
-/// Returns pid -> browser id, and the browsers, oldest first.
-pub fn group(members: &[Member]) -> (HashMap<u32, u32>, Vec<Browser>) {
+/// its parent's answer, see `describe`). Its pids aren't in the map.
+/// Returns pid -> browser id, the browsers, oldest first, and how many
+/// browsers were left out.
+pub fn group(members: &[Member]) -> (HashMap<u32, u32>, Vec<Browser>, usize) {
     let mut mains: Vec<&Member> = members.iter().filter(|m| m.kind == Kind::Main).collect();
     mains.sort_by_key(|m| (m.start, m.pid));
     let mut of = HashMap::new();
@@ -617,7 +640,7 @@ pub fn group(members: &[Member]) -> (HashMap<u32, u32>, Vec<Browser>) {
             b.name = format!("{} ({})", names[i], earlier + 1);
         }
     }
-    (of, browsers)
+    (of, browsers, driven.len())
 }
 
 /// Which kind of browser process this is. `is_main` says it's the app's
@@ -888,7 +911,7 @@ mod tests {
             member(20, Kind::Main, 1, nightly),
             member(21, Kind::Tab, 20, nightly),
         ];
-        let (of, browsers) = group(&members);
+        let (of, browsers, _) = group(&members);
         assert_eq!([of[&11], of[&12], of[&13], of[&21]], [10, 10, 10, 20]);
         let names: Vec<&str> = browsers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["Firefox", "Firefox Nightly"]);
@@ -907,7 +930,7 @@ mod tests {
             member(40, Kind::Main, 1, rel),
             member(21, Kind::Tab, 20, rel),
         ];
-        let (of, browsers) = group(&members);
+        let (of, browsers, _) = group(&members);
         assert_eq!(of[&21], 20, "a tab stays with its own Firefox, not the oldest");
         let names: Vec<&str> = browsers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["Firefox", "Firefox (2)", "Firefox (work)", "Firefox (3)"]);
@@ -919,7 +942,7 @@ mod tests {
 
     #[test]
     fn a_tab_whose_firefox_is_gone_stands_alone() {
-        let (of, browsers) = group(&[member(11, Kind::Tab, 1, "/Applications/Firefox.app")]);
+        let (of, browsers, _) = group(&[member(11, Kind::Tab, 1, "/Applications/Firefox.app")]);
         assert_eq!(of[&11], 11);
         assert_eq!(browsers.len(), 1);
     }
@@ -936,7 +959,7 @@ mod tests {
             member(32, Kind::Gpu, 30, chrome),
             member(34, Kind::Tab, 30, chrome),
         ];
-        let (of, browsers) = group(&members);
+        let (of, browsers, _) = group(&members);
         assert_eq!([of[&31], of[&32], of[&33], of[&34]], [30, 30, 30, 30], "one group, headed by their parent");
         let names: Vec<&str> = browsers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["Firefox", "Google Chrome"], "named after the app, not numbered");
@@ -944,11 +967,11 @@ mod tests {
         assert_eq!(browsers[1].key, chrome);
         assert_eq!(browsers[1].family, Family::Chromium);
         // Only the crash handler left, whose parent is launchd: its own pid heads the group.
-        let (of, browsers) = group(&[member(33, Kind::Other, 1, chrome)]);
+        let (of, browsers, _) = group(&[member(33, Kind::Other, 1, chrome)]);
         assert_eq!((of[&33], browsers[0].id), (33, 33));
         // Two helpers of two apps that share a parent can't share an id.
         let members = [member(31, Kind::Tab, 30, chrome), member(41, Kind::Tab, 30, fx)];
-        let (of, _) = group(&members);
+        let (of, _, _) = group(&members);
         assert_ne!(of[&31], of[&41]);
     }
 
@@ -1079,7 +1102,7 @@ mod tests {
             member(31, Kind::Tab, 30, chrome),
             member(32, Kind::Gpu, 30, chrome),
         ];
-        let (of, browsers) = group(&members);
+        let (of, browsers, _) = group(&members);
         assert_eq!([of[&11], of[&31], of[&32]], [10, 30, 30]);
         assert_eq!(browsers[1].name, "Google Chrome");
         assert_eq!(browsers[1].family, Family::Chromium);
@@ -1092,32 +1115,57 @@ mod tests {
     /// executable, and the arguments after it.
     type Recorded<'a> = (u32, u32, &'a str, &'a [&'a str]);
 
-    /// What the sampler makes of a recorded process list, by the same steps
-    /// as `identify` and `sample`: the browsers it lists, and the processes
-    /// it keeps as (pid, kind, browser id).
+    /// What the sampler makes of a recorded process list: each line goes
+    /// through `describe` as `identify` hands it over, then `group` and
+    /// `keep_grouped` as in `sample`. Returns the browsers it lists and the
+    /// processes it keeps as (pid, kind, browser id).
     fn sampled(list: &[Recorded]) -> (Vec<Browser>, Vec<(u32, Kind, u32)>) {
+        let (browsers, kept, _) = sampled_with_count(list);
+        (browsers, kept)
+    }
+
+    /// The same, with how many browsers were left alone.
+    fn sampled_with_count(list: &[Recorded]) -> (Vec<Browser>, Vec<(u32, Kind, u32)>, usize) {
         let argv = |path: &str, rest: &[&str]| -> Vec<String> {
             std::iter::once(path).chain(rest.iter().copied()).map(str::to_string).collect()
         };
-        let mut members = Vec::new();
-        for &(pid, parent, path, rest) in list {
-            let Some((family, app)) = browser_app(path) else { continue };
-            let args = argv(path, rest);
-            let exe = main_executable(app, family);
-            let kind = classify(family, path, &args, is_main_process(family, app, &exe, path, &args));
-            // The parent's arguments count only when the parent is a browser's process too.
-            let parent_args = list
-                .iter()
-                .find(|l| l.0 == parent && kind != Kind::Main && browser_app(l.2).is_some())
-                .map(|l| argv(l.2, l.3));
-            let automated = driven(&args, parent_args.as_deref());
-            members.push(Member { pid, kind, parent, start: pid as u64, family, app, profile: None, automated });
-        }
-        let (of, browsers) = group(&members);
-        let mut kept: Vec<(u32, Kind, u32)> =
-            members.iter().filter_map(|m| of.get(&m.pid).map(|b| (m.pid, m.kind, *b))).collect();
+        let known: Vec<(u32, Known)> = list
+            .iter()
+            .map(|&(pid, parent, path, rest)| {
+                let exe = browser_app(path).map(|(family, app)| main_executable(app, family)).unwrap_or_default();
+                // As `identify` reads them: the parent's arguments, when the parent is a browser's process.
+                let parent_args = list.iter().find(|l| l.0 == parent && browser_app(l.2).is_some()).map(|l| argv(l.2, l.3));
+                (pid, describe(path, &exe, &argv(path, rest), pid as u64, parent, parent_args.as_deref()))
+            })
+            .collect();
+        let members: Vec<Member> = known
+            .iter()
+            .filter_map(|(pid, k)| match k {
+                Known::Browser { kind, start, parent, family, app, profile, automated, .. } => Some(Member {
+                    pid: *pid,
+                    kind: *kind,
+                    parent: *parent,
+                    start: *start,
+                    family: *family,
+                    app,
+                    profile: profile.as_deref(),
+                    automated: *automated,
+                }),
+                Known::NotBrowser => None,
+            })
+            .collect();
+        let (of, browsers, left_alone) = group(&members);
+        // Every browser process is measured, then the ones without a browser are dropped.
+        let mut procs: Vec<Proc> = members.iter().map(|m| Proc { kind: m.kind, ..proc(m.pid) }).collect();
+        keep_grouped(&mut procs, &of);
+        let mut kept: Vec<(u32, Kind, u32)> = procs.iter().map(|p| (p.pid, p.kind, p.browser)).collect();
         kept.sort_by_key(|k| k.0);
-        (browsers, kept)
+        (browsers, kept, left_alone)
+    }
+
+    /// A measured process that hasn't been tied to a browser yet, as `sample` first makes it.
+    fn proc(pid: u32) -> Proc {
+        Proc { pid, browser: pid, kind: Kind::Tab, mem_mb: 100, cpu: 0.0, age_secs: 60, growth_mb_per_min: 0.0, peak_mb: 100, site: None, trail: Vec::new() }
     }
 
     const TESTING: &str = "/Users/a/Library/Caches/ms-playwright/chromium-1260/chrome-mac-arm64/Google Chrome for Testing.app";
@@ -1178,6 +1226,11 @@ mod tests {
             "-marionette",
             "--marionette",
             "-remote-debugging-port",
+            // Firefox reads its flags in any letter case.
+            "-HEADLESS",
+            "-Marionette",
+            "--Remote-Debugging-Port=9222",
+            "--HEADLESS=new",
         ] {
             assert!(on(&["browser", "--no-first-run", flag, "about:blank"]), "{flag}");
         }
@@ -1253,7 +1306,7 @@ mod tests {
         // The driven browser process (30) isn't among the members. One helper
         // knows (it carries the flag, or read its parent's); the crash handler doesn't.
         let members = [auto(31, Kind::Tab, 30), member(32, Kind::Gpu, 30, chrome), member(33, Kind::Other, 1, chrome)];
-        let (of, browsers) = group(&members);
+        let (of, browsers, _) = group(&members);
         assert!(of.is_empty() && browsers.is_empty(), "{of:?}");
         // Beside the user's own Chrome, only the driven one goes, and the
         // user's keeps its plain name.
@@ -1263,7 +1316,7 @@ mod tests {
             Member { automated: true, ..member(20, Kind::Main, 1, chrome) },
             member(21, Kind::Tab, 20, chrome),
         ];
-        let (of, browsers) = group(&members);
+        let (of, browsers, _) = group(&members);
         assert_eq!(of.keys().copied().collect::<HashSet<_>>(), HashSet::from([10, 11]));
         assert_eq!(browsers.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Google Chrome"]);
         // A parent's flag reaches a helper that doesn't repeat it, and only from a parent.
@@ -1271,6 +1324,217 @@ mod tests {
         assert!(driven(&args(&["helper", "--type=renderer", "--enable-automation"]), None));
         assert!(!driven(&args(&["helper", "--type=renderer"]), Some(&args(&["chrome"]))));
         assert!(!driven(&args(&["helper", "--type=renderer"]), None));
+    }
+
+    fn automated(k: &Known) -> Option<bool> {
+        match k {
+            Known::Browser { automated, .. } => Some(*automated),
+            Known::NotBrowser => None,
+        }
+    }
+
+    #[test]
+    fn describe_ties_the_flag_to_the_process_and_to_what_it_started() {
+        let d = |path: &str, a: &[&str], parent: Option<&[&str]>| {
+            let exe = if path == FIREFOX { "firefox" } else { "Google Chrome" };
+            let parent = parent.map(args);
+            automated(&describe(path, exe, &args(a), 7, 100, parent.as_deref()))
+        };
+        // The browser process itself, by its own arguments.
+        assert_eq!(d(CHROME, &[CHROME, "--remote-debugging-pipe"], None), Some(true));
+        assert_eq!(d(CHROME, &[CHROME], None), Some(false));
+        assert_eq!(d(FIREFOX, &[FIREFOX, "-marionette"], None), Some(true));
+        assert_eq!(d(FIREFOX, &[FIREFOX, "-P", "work"], None), Some(false));
+        // A helper that repeats the flag, and one that leaves it to its browser.
+        let renderer = ["helper", "--type=renderer", "--lang=en-US"];
+        assert_eq!(d(CHROME_RENDERER, &["helper", "--type=renderer", "--remote-debugging-pipe"], None), Some(true));
+        assert_eq!(d(CHROME_RENDERER, &renderer, Some(&[CHROME, "--remote-debugging-port=9222"])), Some(true));
+        assert_eq!(d(CHROME_RENDERER, &renderer, Some(&[CHROME])), Some(false));
+        assert_eq!(d(CHROME_RENDERER, &renderer, None), Some(false));
+        let tab = ["pc", "-isForBrowser", "-prefsHandle", "0:1", "tab"];
+        assert_eq!(d(FIREFOX_TAB, &tab, Some(&[FIREFOX, "-headless"])), Some(true));
+        assert_eq!(d(FIREFOX_TAB, &tab, Some(&[FIREFOX])), Some(false));
+        // A browser's own process isn't driven just because a driven browser started it.
+        assert_eq!(d(CHROME, &[CHROME], Some(&[FIREFOX, "-marionette"])), Some(false));
+        // The rest of what `identify` used to work out is still worked out.
+        let k = describe(FIREFOX, "firefox", &args(&[FIREFOX, "-P", "work", "-marionette"]), 7, 100, None);
+        let Known::Browser { kind, start, parent, family, app, profile, content, named, automated, .. } = k else { panic!("a browser") };
+        assert_eq!((kind, start, parent, family, app.as_str()), (Kind::Main, 7, 100, Family::Gecko, "/Applications/Firefox.app"));
+        assert_eq!((profile.as_deref(), content, named, automated), (Some("work"), false, true, true));
+        let Known::Browser { kind, content, named, .. } = describe(FIREFOX_TAB, "firefox", &args(&tab), 7, 100, None) else { panic!() };
+        assert_eq!((kind, content, named), (Kind::Tab, true, false), "a Firefox content process waits for its name");
+        assert!(matches!(describe("/usr/bin/true", "", &[], 0, 1, None), Known::NotBrowser));
+    }
+
+    #[test]
+    fn a_process_without_a_listed_browser_is_dropped_not_kept() {
+        // 201 belongs to a driven browser, so `group` gave it no browser. Kept,
+        // it would be judged by the general limits and closed.
+        let mut procs = vec![proc(100), proc(101), proc(201)];
+        keep_grouped(&mut procs, &HashMap::from([(100, 100), (101, 100)]));
+        assert_eq!(procs.iter().map(|p| (p.pid, p.browser)).collect::<Vec<_>>(), [(100, 100), (101, 100)]);
+        let mut procs = vec![proc(201)];
+        keep_grouped(&mut procs, &HashMap::new());
+        assert!(procs.is_empty());
+    }
+
+    #[test]
+    fn a_flagged_helper_is_dropped_even_when_its_browser_isnt_driven() {
+        let chrome = "/Applications/Google Chrome.app";
+        let members = [
+            member(10, Kind::Main, 1, chrome),
+            member(11, Kind::Tab, 10, chrome),
+            Member { automated: true, ..member(12, Kind::Tab, 10, chrome) },
+        ];
+        let (of, browsers, left_alone) = group(&members);
+        assert_eq!(of.keys().copied().collect::<HashSet<_>>(), HashSet::from([10, 11]));
+        assert_eq!((browsers.len(), left_alone), (1, 0), "its browser is still listed, and none is counted as left alone");
+    }
+
+    #[test]
+    fn counts_the_browsers_left_alone() {
+        let renderer = &["--type=renderer"];
+        let list: [Recorded; 6] = [
+            (100, 1, CHROME, &[]),
+            (101, 100, CHROME_RENDERER, renderer),
+            (200, 1, CHROME, &["--remote-debugging-pipe"]),
+            (201, 200, CHROME_RENDERER, renderer),
+            (300, 1, FIREFOX, &["-MARIONETTE"]),
+            (301, 300, FIREFOX_TAB, &["-isForBrowser", "tab"]),
+        ];
+        let (browsers, kept, left_alone) = sampled_with_count(&list);
+        assert_eq!((browsers.len(), kept.len(), left_alone), (1, 2, 2));
+        // Only driven browsers running: nothing listed, and the count says why.
+        let (browsers, kept, left_alone) = sampled_with_count(&list[2..]);
+        assert_eq!((browsers.len(), kept.len(), left_alone), (0, 0, 2));
+        assert_eq!(sampled_with_count(&list[..2]).2, 0);
+    }
+
+    /// Stands in for a browser process in the test below: it does nothing
+    /// until the test that started it goes away or kills it. Started with
+    /// TAB_GUARD_STAND_IN_HELPER naming a second copy of this program, it
+    /// starts that as its helper first. Run by hand it returns at once.
+    #[test]
+    #[ignore]
+    fn stand_in_browser() {
+        if std::env::var_os("TAB_GUARD_STAND_IN").is_none() {
+            return;
+        }
+        let helper = std::env::var_os("TAB_GUARD_STAND_IN_HELPER").map(|path| {
+            std::process::Command::new(path)
+                .args(["sampler::tests::stand_in_browser", "--ignored", "--exact", "--", "--type=renderer"])
+                .env_remove("TAB_GUARD_STAND_IN_HELPER")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("the stand-in helper starts")
+        });
+        // Until the parent is gone (then launchd is the parent), or a minute at most.
+        for _ in 0..600 {
+            if unsafe { libc::getppid() } == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(mut h) = helper {
+            let _ = h.kill();
+            let _ = h.wait();
+        }
+    }
+
+    /// Kills the stand-ins and removes their folder, whatever the test does.
+    struct StandIns(Vec<std::process::Child>, std::path::PathBuf);
+    impl Drop for StandIns {
+        fn drop(&mut self) {
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    /// The whole of `Sampler::sample`, kernel calls included, on real
+    /// processes: copies of this test program placed where a Google Chrome
+    /// would be, one started plainly and one with an automation flag, each
+    /// with a renderer that doesn't repeat it. The sampler must list the
+    /// plain one with its tab and leave the driven one out altogether.
+    #[test]
+    fn the_sampler_leaves_a_running_driven_browser_out() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("tab-guard-stand-ins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let me = std::env::current_exe().unwrap();
+        // Each needs a file of its own. A hard link won't do: the kernel
+        // names a process by any one of its file's names (how a Chrome
+        // updated while it ran got lost in 1.0.0). On this file system a
+        // copy shares its blocks with the original, so it costs nothing.
+        let place = |to: &std::path::Path| {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&me, to).unwrap();
+        };
+        let mut stand_ins = StandIns(Vec::new(), dir.clone());
+        let mut start = |folder: &str, flags: &[&str]| -> (u32, String) {
+            let app = dir.join(folder).join("Google Chrome.app");
+            let main = app.join("Contents/MacOS/Google Chrome");
+            let helper = app.join("Contents/Frameworks/Helper.app/Contents/MacOS/Helper");
+            place(&main);
+            place(&helper);
+            let child = Command::new(&main)
+                .args(["sampler::tests::stand_in_browser", "--ignored", "--exact", "--"])
+                .args(flags)
+                .env("TAB_GUARD_STAND_IN", "1")
+                .env("TAB_GUARD_STAND_IN_HELPER", &helper)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("the stand-in starts");
+            let pid = child.id();
+            stand_ins.0.push(child);
+            // As the kernel will name it (the temp folder is behind a symlink).
+            (pid, std::fs::canonicalize(&app).unwrap().to_string_lossy().into_owned())
+        };
+        let (plain, plain_app) = start("plain", &[]);
+        let (driven, driven_app) = start("driven", &["--remote-debugging-pipe"]);
+
+        // Each stand-in needs a moment to start its helper.
+        let mut sampler = Sampler::new();
+        let mut seen = None;
+        for _ in 0..100 {
+            let (procs, browsers, left_alone) = sampler.sample();
+            let helper_up = |app: &str| {
+                sampler.known.values().any(|k| matches!(k, Known::Browser { kind: Kind::Tab, app: a, .. } if a == app))
+            };
+            if helper_up(&plain_app) && helper_up(&driven_app) {
+                seen = Some((procs, browsers, left_alone));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (procs, browsers, left_alone) = seen.expect("both stand-ins and their helpers were seen within ten seconds");
+
+        // The plain one is a browser with one tab.
+        let listed: Vec<&Browser> = browsers.iter().filter(|b| b.app == plain_app).collect();
+        assert_eq!(listed.iter().map(|b| b.id).collect::<Vec<_>>(), [plain]);
+        let mine: Vec<(Kind, bool)> = procs.iter().filter(|p| p.browser == plain).map(|p| (p.kind, p.pid == plain)).collect();
+        assert_eq!(mine.len(), 2, "{mine:?}");
+        assert!(mine.contains(&(Kind::Main, true)) && mine.contains(&(Kind::Tab, false)), "{mine:?}");
+
+        // The driven one isn't listed, none of its processes is kept, and it's counted.
+        assert!(browsers.iter().all(|b| b.app != driven_app), "{browsers:?}");
+        let its: HashSet<u32> = sampler
+            .known
+            .iter()
+            .filter(|(_, k)| matches!(k, Known::Browser { app, .. } if *app == driven_app))
+            .map(|(pid, _)| *pid)
+            .collect();
+        assert_eq!(its.len(), 2, "its main and its helper were both looked at");
+        assert!(its.contains(&driven));
+        for (pid, k) in sampler.known.iter().filter(|(pid, _)| its.contains(pid)) {
+            assert_eq!(automated(k), Some(true), "pid {pid} is known to be driven, the helper through its parent");
+        }
+        assert!(procs.iter().all(|p| !its.contains(&p.pid) && !its.contains(&p.browser)), "none of its processes is kept");
+        assert!(left_alone >= 1);
     }
 
     fn procargs(argc: i32, exec: &str, pad: usize, argv: &[&str], env: &[&str]) -> Vec<u8> {
@@ -1343,10 +1607,10 @@ mod tests {
         let mut s = Sampler::new();
         s.sample();
         std::thread::sleep(Duration::from_secs(1));
-        let (procs, browsers) = s.sample();
+        let (procs, browsers, left_alone) = s.sample();
         let total: u64 = procs.iter().map(|p| p.mem_mb).sum();
         let tabs = procs.iter().filter(|p| p.kind == Kind::Tab).count();
-        println!("{} browser processes, {tabs} tabs, {total} MB", procs.len());
+        println!("{} browser processes, {tabs} tabs, {total} MB; {left_alone} more browsers left alone", procs.len());
         for b in &browsers {
             let n = procs.iter().filter(|p| p.browser == b.id).count();
             println!("{} ({}): {n} processes, {}", b.name, b.id, b.app);
