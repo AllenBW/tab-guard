@@ -59,6 +59,8 @@ test("the switch pauses Tab Guard until it's turned back on", async ({ page }) =
 });
 
 test("a timed pause from the menu bar says when it ends", async ({ page }) => {
+  // At noon: a pause started after 11 at night ends "tomorrow".
+  await page.clock.setFixedTime(new Date(2026, 11, 28, 12));
   await open(page, "?paused=hour");
   await expect(page.locator("#banner")).toContainText(/^Tab Guard is paused until \d{1,2}:\d\d(\s?[AP]M)?, then turns itself back on/);
   await page.locator("label.switch").click();
