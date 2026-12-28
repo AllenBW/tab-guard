@@ -44,18 +44,80 @@ impl Shared {
         *self.window_seen.lock().unwrap() = Instant::now();
     }
 
-    /// Whether a restart at `now` would take the window away from someone
-    /// looking at it. One left on another desktop, minimized or covered for
-    /// `OUT_OF_SIGHT` doesn't count: it once held an update back for days.
-    fn window_in_use(&self, now: Instant) -> bool {
+    /// Whether a restart would take the window away from someone using it,
+    /// when the Mac has gone `idle` this long without keyboard or mouse input.
+    /// A window left on another desktop, minimized or covered for
+    /// `OUT_OF_SIGHT` doesn't count: one once held an update back for days.
+    /// Nor does one in view on a Mac nobody has touched for `NOBODY_HERE`.
+    fn window_in_use(&self, idle: Duration) -> bool {
         self.window_open.load(Ordering::Relaxed)
-            && now.saturating_duration_since(*self.window_seen.lock().unwrap()) < OUT_OF_SIGHT
+            && self.window_seen.lock().unwrap().elapsed() < OUT_OF_SIGHT
+            && idle < NOBODY_HERE
+    }
+
+    /// Return when it's time to restart into an installed update: in a moment
+    /// when the user asked, otherwise once the window isn't in use.
+    fn wait_to_restart(&self, by_user: bool, idle: impl Fn() -> Duration, mut sleep: impl FnMut(Duration)) {
+        sleep(Duration::from_secs(2));
+        while !by_user && self.window_in_use(idle()) {
+            sleep(Duration::from_secs(10));
+        }
+    }
+
+    fn update_ready(&self) -> Option<String> {
+        self.update_ready.lock().unwrap().clone()
+    }
+
+    /// Whether the 6-hourly check should run. Not once an update is installed
+    /// and waiting: this process would only install the same one again.
+    fn check_due(&self) -> bool {
+        self.update_ready().is_none() && self.guard.lock().unwrap().config.auto_update
+    }
+
+    /// Record that `version` is installed, and say when it starts.
+    fn installed(&self, current: &str, version: String, by_user: bool) -> String {
+        // The user can ask while it's already installed and waiting.
+        if self.update_ready().is_none() {
+            self.guard.lock().unwrap().push_event("info", format!("Updated from {current} to {version}"));
+        }
+        let when = if by_user { "Restarting…" } else { "It starts when you close this window, or by itself once you're not using it." };
+        let text = format!("Installed Tab Guard {version}. {when}");
+        set_update_status(self, text.clone());
+        // The notice in the window is about waiting, which the user's own check doesn't.
+        *self.update_ready.lock().unwrap() = (!by_user).then_some(version);
+        text
+    }
+
+    /// What the window shows. Its page asks only while it's in view.
+    fn window_view(&self, version: String) -> WindowView {
+        self.window_seen_now();
+        let view = self.guard.lock().unwrap().view();
+        let update_status = self.update_status.lock().unwrap().clone();
+        WindowView { view, version, update_status, update_ready: self.update_ready() }
     }
 }
 
 /// How long an open window has to be out of view before an installed update
 /// stops waiting for it to be closed.
 const OUT_OF_SIGHT: Duration = Duration::from_secs(5 * 60);
+
+/// How long without keyboard or mouse input before a window in view stops
+/// holding an installed update back too, for a Mac whose display stays on.
+const NOBODY_HERE: Duration = Duration::from_secs(10 * 60);
+
+/// How long since the keyboard, mouse or trackpad was last used. Only the
+/// time, never what was typed, so macOS asks for no permission.
+fn idle_time() -> Duration {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    const HID_SYSTEM_STATE: i32 = 1;
+    const ANY_INPUT: u32 = !0;
+    let secs = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT) };
+    // Anything that isn't a length of time counts as just used.
+    Duration::try_from_secs_f64(secs).unwrap_or_default()
+}
 
 /// Ask a tab process to quit, then force it if it's still there. The
 /// browser shows the tab as crashed, with a button to reload it.
@@ -460,14 +522,7 @@ struct WindowView {
 
 #[tauri::command]
 fn get_view(app: AppHandle, shared: State<'_, Arc<Shared>>) -> WindowView {
-    shared.window_seen_now();
-    let view = shared.guard.lock().unwrap().view();
-    WindowView {
-        view,
-        version: app.package_info().version.to_string(),
-        update_status: shared.update_status.lock().unwrap().clone(),
-        update_ready: shared.update_ready.lock().unwrap().clone(),
-    }
+    shared.window_view(app.package_info().version.to_string())
 }
 
 /// The newest closes on record, for the window's "Closed tabs" view. Asked
@@ -716,31 +771,24 @@ fn set_update_status(shared: &Shared, text: String) {
 
 /// Run one check and report it. After an install, restart into the new
 /// version: right away when the user asked, otherwise once the window is
-/// closed or out of sight, so it doesn't vanish under them.
+/// closed or not in use, so it doesn't vanish under them.
 async fn check_for_updates_now(app: &AppHandle, shared: &Arc<Shared>, by_user: bool) -> Result<String, String> {
     let current = app.package_info().version.to_string();
     let at = || local_time(unix_now())[11..16].to_string();
-    match install_update(app).await {
+    // One already installed and waiting isn't downloaded again.
+    let waiting = shared.update_ready();
+    let found = if waiting.is_some() { Ok(waiting) } else { install_update(app).await };
+    match found {
         Ok(None) => {
             let text = format!("Tab Guard {current} is the latest version (checked {})", at());
             set_update_status(shared, text.clone());
             Ok(text)
         }
         Ok(Some(version)) => {
-            shared.guard.lock().unwrap().push_event("info", format!("Updated from {current} to {version}"));
-            let text = if by_user {
-                format!("Installed Tab Guard {version}. Restarting…")
-            } else {
-                format!("Installed Tab Guard {version}. It starts once this window is closed or out of sight.")
-            };
-            set_update_status(shared, text.clone());
-            *shared.update_ready.lock().unwrap() = Some(version);
+            let text = shared.installed(&current, version, by_user);
             let (app, shared) = (app.clone(), shared.clone());
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
-                while !by_user && shared.window_in_use(Instant::now()) {
-                    std::thread::sleep(Duration::from_secs(10));
-                }
+                shared.wait_to_restart(by_user, idle_time, std::thread::sleep);
                 app.restart();
             });
             Ok(text)
@@ -755,13 +803,10 @@ async fn check_for_updates_now(app: &AppHandle, shared: &Arc<Shared>, by_user: b
 }
 
 /// A minute after launch, then every 6 hours, while automatic updates are on.
-/// Not once one is installed and waiting: this process would only find and
-/// install the same one again.
 fn update_loop(app: AppHandle, shared: Arc<Shared>) {
     std::thread::sleep(Duration::from_secs(60));
     loop {
-        let waiting = shared.update_ready.lock().unwrap().is_some();
-        if !waiting && shared.guard.lock().unwrap().config.auto_update {
+        if shared.check_due() {
             let _ = tauri::async_runtime::block_on(check_for_updates_now(&app, &shared, false));
         }
         std::thread::sleep(Duration::from_secs(6 * 3600));
@@ -1022,24 +1067,98 @@ mod tests {
         assert_eq!(fit_height(300.0, 1100.0), MIN_HEIGHT);
     }
 
-    #[test]
-    fn an_update_waits_for_a_window_in_view_but_not_a_forgotten_one() {
-        let opened = Instant::now();
-        let shared = Shared {
+    /// The app's state with its window open and in view.
+    fn with_window() -> Shared {
+        Shared {
             guard: Mutex::new(Guard::new(Config::default(), None, None)),
             wake: Mutex::new(mpsc::channel().0),
             window_open: AtomicBool::new(true),
-            window_seen: Mutex::new(opened),
+            window_seen: Mutex::new(Instant::now()),
             update_ready: Mutex::new(None),
             update_status: Mutex::new(String::new()),
-        };
-        assert!(shared.window_in_use(opened), "just opened");
-        assert!(shared.window_in_use(opened + Duration::from_secs(60)), "covered for a minute");
-        assert!(!shared.window_in_use(opened + OUT_OF_SIGHT), "left open out of sight");
-        *shared.window_seen.lock().unwrap() = opened + OUT_OF_SIGHT;
-        assert!(shared.window_in_use(opened + OUT_OF_SIGHT), "back in view");
-        shared.window_open.store(false, Ordering::Relaxed);
-        assert!(!shared.window_in_use(opened + OUT_OF_SIGHT), "closed");
+        }
+    }
+
+    const IN_USE: Duration = Duration::ZERO;
+
+    /// How long an update waits, in seconds, for up to an hour. `each` runs
+    /// after every sleep with the time since the start; sleeping takes no time
+    /// but ages the last look at the window.
+    fn waited(shared: &Shared, by_user: bool, idle: impl Fn(u64) -> Duration, mut each: impl FnMut(u64)) -> u64 {
+        let total = std::cell::Cell::new(0);
+        shared.wait_to_restart(by_user, || idle(total.get()), |d| {
+            total.set(total.get() + d.as_secs());
+            if total.get() > 3600 {
+                shared.window_open.store(false, Ordering::Relaxed);
+            }
+            *shared.window_seen.lock().unwrap() -= d;
+            each(total.get());
+        });
+        total.get()
+    }
+
+    #[test]
+    fn an_update_doesnt_wait_for_a_forgotten_window() {
+        let secs = waited(&with_window(), false, |_| IN_USE, |_| {});
+        assert!((300..=310).contains(&secs), "out of sight, restarted after {secs} s");
+    }
+
+    #[test]
+    fn an_update_waits_while_the_window_is_in_view_and_in_use() {
+        let s = with_window();
+        // The page asks for the view while it can be seen; that alone keeps the window.
+        let secs = waited(&s, false, |_| IN_USE, |_| drop(s.window_view("1.0.0".into())));
+        assert!(secs > 3600, "restarted under the user after {secs} s");
+        // Closing it ends the wait at the next look.
+        let s = with_window();
+        let secs = waited(&s, false, |_| IN_USE, |t| {
+            s.window_seen_now();
+            s.window_open.store(t < 1000, Ordering::Relaxed);
+        });
+        assert!((1000..=1010).contains(&secs), "closed at 1000 s, restarted after {secs} s");
+    }
+
+    #[test]
+    fn an_update_doesnt_wait_for_a_window_in_view_on_an_idle_mac() {
+        let s = with_window();
+        let secs = waited(&s, false, Duration::from_secs, |_| s.window_seen_now());
+        assert!((600..=610).contains(&secs), "nobody there, restarted after {secs} s");
+    }
+
+    #[test]
+    fn an_update_restarts_at_once_with_no_window_or_when_asked() {
+        let s = with_window();
+        assert_eq!(waited(&s, true, |_| IN_USE, |_| {}), 2, "asked for");
+        s.window_open.store(false, Ordering::Relaxed);
+        assert_eq!(waited(&s, false, |_| IN_USE, |_| {}), 2, "no window");
+    }
+
+    #[test]
+    fn a_waiting_update_shows_in_the_window_and_isnt_installed_again() {
+        let s = with_window();
+        s.guard.lock().unwrap().config.auto_update = true;
+        assert!(s.check_due());
+        assert_eq!(s.window_view("1.0.0".into()).update_ready, None);
+
+        let text = s.installed("1.0.0", "1.0.1".into(), false);
+        assert!(text.contains("when you close this window"), "{text}");
+        let view = s.window_view("1.0.0".into());
+        assert_eq!((view.update_ready.as_deref(), view.update_status), (Some("1.0.1"), text));
+        assert!(!s.check_due(), "it's already installed");
+
+        // Asking for it now restarts: nothing is waiting for the window, and it was installed once.
+        let text = s.installed("1.0.0", "1.0.1".into(), true);
+        assert!(text.ends_with("Restarting…"), "{text}");
+        let view = s.window_view("1.0.0".into());
+        assert_eq!((view.update_ready, view.update_status), (None, text));
+        assert_eq!(view.view.events.iter().filter(|e| e.text.starts_with("Updated from")).count(), 1);
+    }
+
+    #[test]
+    fn the_6_hourly_check_can_be_turned_off() {
+        let s = with_window();
+        s.guard.lock().unwrap().config.auto_update = false;
+        assert!(!s.check_due());
     }
 
     #[test]

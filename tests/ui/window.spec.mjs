@@ -272,12 +272,27 @@ test("no closes yet says so, and Chrome's are grouped by browser", async ({ page
 
 test("an installed update waiting for the window says so on every tab", async ({ page }) => {
   await open(page, "?update=ready");
-  const notice = page.getByText("Tab Guard 1.0.1 is installed. Close this window to start it");
+  const notice = page.getByText("Tab Guard 1.0.1 is installed. It starts when you close this window, or by itself once you're not using it.");
   await expect(notice).toBeVisible();
   await tab(page, "About").click();
   await expect(notice).toBeVisible();
   await open(page);
   await expect(notice).toHaveCount(0);
+});
+
+test("a window out of sight stops asking for the view, so an update doesn't wait for it", async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  const asked = async () => (await sent(page, "get_view")).length;
+  const show = (state) =>
+    page.evaluate((s) => Object.defineProperty(document, "visibilityState", { value: s, configurable: true }), state);
+  await show("hidden");
+  const before = await asked();
+  await page.clock.runFor(60_000);
+  expect(await asked()).toBe(before);
+  await show("visible");
+  await page.clock.runFor(60_000);
+  expect(await asked()).toBeGreaterThanOrEqual(before + 29);
 });
 
 test("an update check answers under its button", async ({ page }) => {

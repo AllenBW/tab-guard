@@ -6,9 +6,11 @@
   doesn't restart into it while its window is open, so the window doesn't vanish while you're using it.
   A window left open on another desktop, minimized or covered held the update back for as long as it
   stayed open, with the old version still at work. Now the wait ends once the window has been out of
-  sight for five minutes.
+  sight for five minutes, or once the Mac has had no keyboard or mouse input for ten, even with the
+  window in view. The window isn't opened again after that restart. macOS tells Tab Guard only how long
+  ago the last input was, and it needs no permission.
 - While an update does wait, the window says so at the top of every tab, not only under **Check for
-  updates**.
+  updates**. Pressing that button then restarts right away instead of downloading the update again.
 - To get past the wait in 1.1.3 or earlier, close Tab Guard's window, or quit Tab Guard and open it again.
 
 ## 1.1.3

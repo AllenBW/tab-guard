@@ -16,6 +16,9 @@ github.com and carries no information about you or your browsers. Each update is
 signature-checked before it's installed. Turn it off under **Limits & settings → General**, and
 nothing leaves your Mac at all.
 
+While an installed update waits for you to finish with Tab Guard's window, Tab Guard asks macOS how
+long ago the keyboard or mouse was last used, never what was typed or clicked.
+
 ## Sites
 
 Browsers don't tell other apps which website a process holds, and Tab Guard doesn't look for it.

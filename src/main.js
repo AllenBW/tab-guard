@@ -126,7 +126,7 @@ function render() {
 
   $("#update-ready").hidden = !view.update_ready;
   $("#update-ready").textContent = view.update_ready
-    ? `Tab Guard ${view.update_ready} is installed. Close this window to start it; until then ${view.version} keeps running.` : "";
+    ? `Tab Guard ${view.update_ready} is installed. It starts when you close this window, or by itself once you're not using it.` : "";
 
   const welcome = $("#welcome");
   if (!config.welcomed && !welcome.open) welcome.showModal();
