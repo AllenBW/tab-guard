@@ -270,6 +270,16 @@ test("no closes yet says so, and Chrome's are grouped by browser", async ({ page
   await expect(page.locator("#close-rows tr")).toContainText("Google Chrome");
 });
 
+test("an installed update waiting for the window says so on every tab", async ({ page }) => {
+  await open(page, "?update=ready");
+  const notice = page.getByText("Tab Guard 1.0.1 is installed. Close this window to start it");
+  await expect(notice).toBeVisible();
+  await tab(page, "About").click();
+  await expect(notice).toBeVisible();
+  await open(page);
+  await expect(notice).toHaveCount(0);
+});
+
 test("an update check answers under its button", async ({ page }) => {
   await open(page);
   await tab(page, "About").click();

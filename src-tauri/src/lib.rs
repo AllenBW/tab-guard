@@ -26,6 +26,11 @@ struct Shared {
     wake: Mutex<Sender<()>>,
     /// Tracked here so the monitor never has to ask the window (a main-thread call).
     window_open: AtomicBool,
+    /// When the window was last in view: its page asks for `get_view` every
+    /// 2 seconds, but only while macOS says some of it can be seen.
+    window_seen: Mutex<Instant>,
+    /// The version installed and waiting for a restart, if there is one.
+    update_ready: Mutex<Option<String>>,
     /// The latest update check, in words, for the settings tab.
     update_status: Mutex<String>,
 }
@@ -34,7 +39,23 @@ impl Shared {
     fn wake(&self) {
         let _ = self.wake.lock().unwrap().send(());
     }
+
+    fn window_seen_now(&self) {
+        *self.window_seen.lock().unwrap() = Instant::now();
+    }
+
+    /// Whether a restart at `now` would take the window away from someone
+    /// looking at it. One left on another desktop, minimized or covered for
+    /// `OUT_OF_SIGHT` doesn't count: it once held an update back for days.
+    fn window_in_use(&self, now: Instant) -> bool {
+        self.window_open.load(Ordering::Relaxed)
+            && now.saturating_duration_since(*self.window_seen.lock().unwrap()) < OUT_OF_SIGHT
+    }
 }
+
+/// How long an open window has to be out of view before an installed update
+/// stops waiting for it to be closed.
+const OUT_OF_SIGHT: Duration = Duration::from_secs(5 * 60);
 
 /// Ask a tab process to quit, then force it if it's still there. The
 /// browser shows the tab as crashed, with a button to reload it.
@@ -351,6 +372,7 @@ fn show_window(app: &AppHandle) {
             }
         }
     }
+    shared.window_seen_now();
     shared.window_open.store(true, Ordering::Relaxed);
     shared.wake();
 }
@@ -432,15 +454,19 @@ struct WindowView {
     view: View,
     version: String,
     update_status: String,
+    /// The version that starts once this window is out of the way.
+    update_ready: Option<String>,
 }
 
 #[tauri::command]
 fn get_view(app: AppHandle, shared: State<'_, Arc<Shared>>) -> WindowView {
+    shared.window_seen_now();
     let view = shared.guard.lock().unwrap().view();
     WindowView {
         view,
         version: app.package_info().version.to_string(),
         update_status: shared.update_status.lock().unwrap().clone(),
+        update_ready: shared.update_ready.lock().unwrap().clone(),
     }
 }
 
@@ -690,7 +716,7 @@ fn set_update_status(shared: &Shared, text: String) {
 
 /// Run one check and report it. After an install, restart into the new
 /// version: right away when the user asked, otherwise once the window is
-/// closed so it doesn't vanish under them.
+/// closed or out of sight, so it doesn't vanish under them.
 async fn check_for_updates_now(app: &AppHandle, shared: &Arc<Shared>, by_user: bool) -> Result<String, String> {
     let current = app.package_info().version.to_string();
     let at = || local_time(unix_now())[11..16].to_string();
@@ -705,13 +731,14 @@ async fn check_for_updates_now(app: &AppHandle, shared: &Arc<Shared>, by_user: b
             let text = if by_user {
                 format!("Installed Tab Guard {version}. Restarting…")
             } else {
-                format!("Installed Tab Guard {version}. It restarts into it when you close this window.")
+                format!("Installed Tab Guard {version}. It starts once this window is closed or out of sight.")
             };
             set_update_status(shared, text.clone());
+            *shared.update_ready.lock().unwrap() = Some(version);
             let (app, shared) = (app.clone(), shared.clone());
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(2));
-                while !by_user && shared.window_open.load(Ordering::Relaxed) {
+                while !by_user && shared.window_in_use(Instant::now()) {
                     std::thread::sleep(Duration::from_secs(10));
                 }
                 app.restart();
@@ -728,10 +755,13 @@ async fn check_for_updates_now(app: &AppHandle, shared: &Arc<Shared>, by_user: b
 }
 
 /// A minute after launch, then every 6 hours, while automatic updates are on.
+/// Not once one is installed and waiting: this process would only find and
+/// install the same one again.
 fn update_loop(app: AppHandle, shared: Arc<Shared>) {
     std::thread::sleep(Duration::from_secs(60));
     loop {
-        if shared.guard.lock().unwrap().config.auto_update {
+        let waiting = shared.update_ready.lock().unwrap().is_some();
+        if !waiting && shared.guard.lock().unwrap().config.auto_update {
             let _ = tauri::async_runtime::block_on(check_for_updates_now(&app, &shared, false));
         }
         std::thread::sleep(Duration::from_secs(6 * 3600));
@@ -816,6 +846,8 @@ pub fn run() {
                 guard: Mutex::new(guard),
                 wake: Mutex::new(tx),
                 window_open: AtomicBool::new(false),
+                window_seen: Mutex::new(Instant::now()),
+                update_ready: Mutex::new(None),
                 update_status: Mutex::new(String::new()),
             });
             app.manage(shared.clone());
@@ -988,6 +1020,26 @@ mod tests {
         assert_eq!(fit_height(812.4, 1100.0), 813.0);
         assert_eq!(fit_height(2400.0, 1100.0), 1100.0, "never taller than the screen");
         assert_eq!(fit_height(300.0, 1100.0), MIN_HEIGHT);
+    }
+
+    #[test]
+    fn an_update_waits_for_a_window_in_view_but_not_a_forgotten_one() {
+        let opened = Instant::now();
+        let shared = Shared {
+            guard: Mutex::new(Guard::new(Config::default(), None, None)),
+            wake: Mutex::new(mpsc::channel().0),
+            window_open: AtomicBool::new(true),
+            window_seen: Mutex::new(opened),
+            update_ready: Mutex::new(None),
+            update_status: Mutex::new(String::new()),
+        };
+        assert!(shared.window_in_use(opened), "just opened");
+        assert!(shared.window_in_use(opened + Duration::from_secs(60)), "covered for a minute");
+        assert!(!shared.window_in_use(opened + OUT_OF_SIGHT), "left open out of sight");
+        *shared.window_seen.lock().unwrap() = opened + OUT_OF_SIGHT;
+        assert!(shared.window_in_use(opened + OUT_OF_SIGHT), "back in view");
+        shared.window_open.store(false, Ordering::Relaxed);
+        assert!(!shared.window_in_use(opened + OUT_OF_SIGHT), "closed");
     }
 
     #[test]
