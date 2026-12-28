@@ -45,7 +45,7 @@ impl Shared {
     }
 
     /// Whether a restart would take the window away from someone using it,
-    /// when the Mac has gone `idle` this long without keyboard or mouse input.
+    /// when the Mac has gone `idle` this long without keyboard, mouse or trackpad input.
     /// A window left on another desktop, minimized or covered for
     /// `OUT_OF_SIGHT` doesn't count: one once held an update back for days.
     /// Nor does one in view on a Mac nobody has touched for `NOBODY_HERE`.
@@ -101,7 +101,7 @@ impl Shared {
 /// stops waiting for it to be closed.
 const OUT_OF_SIGHT: Duration = Duration::from_secs(5 * 60);
 
-/// How long without keyboard or mouse input before a window in view stops
+/// How long without keyboard, mouse or trackpad input before a window in view stops
 /// holding an installed update back too, for a Mac whose display stays on.
 const NOBODY_HERE: Duration = Duration::from_secs(10 * 60);
 

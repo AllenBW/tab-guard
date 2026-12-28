@@ -151,7 +151,7 @@ Tab Guard sends nothing about you or your browsing: no analytics, no accounts, n
 The only thing it fetches is its own update from GitHub, every 6 hours, and you can turn that off
 in **Limits & settings → General**. It restarts into a new version by itself, waiting while you're
 using its window: until you close it, it has been out of sight for five minutes, or the Mac has had no
-keyboard or mouse input for ten. [PRIVACY.md](PRIVACY.md) has the details.
+keyboard, mouse or trackpad input for ten. [PRIVACY.md](PRIVACY.md) has the details.
 
 ## Build from source
 
