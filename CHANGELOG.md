@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.3
 
 - Browsers a test tool is driving are left alone. Tab Guard took Google Chrome for Testing (what
   Playwright and Puppeteer download) for Chrome and closed its pages past the per-tab limit, seconds
